@@ -1,4 +1,4 @@
-Live /mcp URL: (fill in after `npm run deploy`)
+Live /mcp URL: https://learn-mcp-step-01.samad-stockroom.workers.dev/mcp
 
 ## Run
 
