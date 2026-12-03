@@ -9,7 +9,7 @@
 ## The seven checks
 | Check | Passed? | What I read or how I got there |
 | --- | --- | --- |
-| 1. Git and GitHub | Not yet | Commit, tag and push still to do in GitHub Desktop |
+| 1. Git and GitHub | Not yet | Committed and pushed NOTES.md in GitHub Desktop; tag step-00-done still to add and push |
 | 2. The terminal | Yes | Set and read an env var; a new window does not keep it |
 | 3. Reading TypeScript | Not yet | First answers wrong; re-test pending after reading 13.6, 14.4, 14.8 |
 | 4. HTTP, JSON and APIs | Yes, with help | Read status 200, content-type and default_branch from the GitHub API |
