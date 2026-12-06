@@ -1,0 +1,37 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "learn-mcp-step-04-v2",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-05",
+  "observability": {
+    "enabled": true
+  },
+  "kv_namespaces": [
+    {
+      "binding": "NOTES",
+      "id": "27cc1c3bbcd54236899ccda4163b3e36"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "AUTH_DB",
+      "database_name": "learn-mcp-step-04-auth",
+      "database_id": "18aae260-89d9-4ea3-8436-0ec46f94c83a"
+    }
+  ],
+  // The deployed server's own URL. `.dev.vars` overrides this to the local
+  // port during `wrangler dev`, since Better Auth and the MCP resource
+  // identifier both need to match whichever origin is actually serving them.
+  "vars": {
+    "BETTER_AUTH_URL": "https://learn-mcp-step-04-v2.samad-stockroom.workers.dev"
+  },
+  // Better Auth's dependency tree pulls in both the "zod" and "zod/v4"
+  // subpaths; left alone, esbuild bundles two separate Zod instances and
+  // Better Auth's internal z.lazy() calls crash at startup with
+  // "ZodLazy is not a constructor" because the schema it built with one
+  // copy is checked against the other's classes. Aliasing "zod/v4" to our
+  // own "zod" (v4.6.7, already a dependency) collapses them back to one.
+  "alias": {
+    "zod/v4": "zod"
+  }
+}

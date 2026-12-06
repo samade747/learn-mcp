@@ -15,5 +15,10 @@ coverage/
 .env.*
 !.env.example
 
+# Throwaway local databases (e.g. a step's auth.cli.ts, used only so
+# `npx auth generate`/`migrate` has something to introspect outside Workers)
+*.sqlite
+*.sqlite3
+
 # OS and editor clutter
 .DS_Store
