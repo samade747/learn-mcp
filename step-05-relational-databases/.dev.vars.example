@@ -1,0 +1,4 @@
+BETTER_AUTH_SECRET=replace-with-a-generated-32-plus-character-secret
+BETTER_AUTH_URL=http://127.0.0.1:8795
+DATABASE_URL=postgresql://user:password@host/dbname?sslmode=require
+TEST_DATABASE_URL=postgresql://user:password@host/dbname?sslmode=require
