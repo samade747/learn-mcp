@@ -1,0 +1,15 @@
+BETTER_AUTH_SECRET=replace-with-a-generated-32-plus-character-secret
+BETTER_AUTH_URL=http://127.0.0.1:8796
+# Owner-role connection string against the dev branch: db/migrate.mjs,
+# db/seed-company.mjs, and db.test.ts's raw-connectivity smoke test (which
+# creates a scratch table, something the least-privilege role below can't
+# do) all need DDL rights.
+DATABASE_URL=postgresql://owner:password@host/dbname?sslmode=require
+TEST_DATABASE_URL=postgresql://owner:password@host/dbname?sslmode=require
+# Least-privilege app_connector role against the dev branch — what the
+# deployed server actually connects as (through Hyperdrive in production).
+# Used by every test that exercises a tool's behavior, not raw connectivity.
+TEST_CONNECTOR_DATABASE_URL=postgresql://app_connector:password@host/dbname?sslmode=require
+# Direct (non-pooled) connector-role connection string, read by `npm run dev`
+# (via scripts/dev.mjs) so the Hyperdrive binding works locally.
+CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=postgresql://app_connector:password@host/dbname?sslmode=require
