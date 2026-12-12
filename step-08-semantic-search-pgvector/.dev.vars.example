@@ -1,0 +1,38 @@
+BETTER_AUTH_SECRET=replace-with-a-generated-32-plus-character-secret
+BETTER_AUTH_URL=http://127.0.0.1:8798
+# Picks the deterministic test embedder (src/embeddings.ts) for `npm test`
+# and `npm run dev`, so neither needs the AI binding to run remotely or a
+# Cloudflare login. The deployed Worker's own wrangler.jsonc vars never
+# set this, so it always uses the real bge-m3 model — a passage embedded
+# with one and searched with the other would never match.
+EMBEDDINGS_MODE=test
+# Owner-role connection string against the dev branch: db/migrate.mjs,
+# db/seed-company.mjs, and db.test.ts's raw-connectivity smoke test (which
+# creates a scratch table, something the least-privilege role below can't
+# do) all need DDL rights.
+DATABASE_URL=postgresql://owner:password@host/dbname?sslmode=require
+TEST_DATABASE_URL=postgresql://owner:password@host/dbname?sslmode=require
+# Least-privilege app_connector role against the dev branch — what the
+# deployed server actually connects as (through Hyperdrive in production).
+# Used by every test that exercises a tool's behavior, not raw connectivity.
+TEST_CONNECTOR_DATABASE_URL=postgresql://app_connector:password@host/dbname?sslmode=require
+# Direct (non-pooled) connector-role connection string, read by `npm run dev`
+# (via scripts/dev.mjs) so the Hyperdrive binding works locally.
+CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=postgresql://app_connector:password@host/dbname?sslmode=require
+# The dedicated "enterprise" tier's own database (step-08-enterprise branch),
+# bound as the HYPERDRIVE_ENTERPRISE Hyperdrive config. Same shapes as the
+# four variables above, but for the one dedicated-tier company's own
+# database, never the shared one.
+DATABASE_URL_ENTERPRISE=postgresql://owner:password@host/dbname?sslmode=require
+TEST_DATABASE_URL_ENTERPRISE=postgresql://owner:password@host/dbname?sslmode=require
+TEST_CONNECTOR_DATABASE_URL_ENTERPRISE=postgresql://app_connector:password@host/dbname?sslmode=require
+CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_ENTERPRISE=postgresql://app_connector:password@host/dbname?sslmode=require
+# Used only by `npm run embed` (db/embed.mjs), which runs on your machine
+# and calls Workers AI directly over HTTPS to embed the real sales
+# policies in db/policies/. Named WORKERS_AI_API_TOKEN rather than
+# CLOUDFLARE_API_TOKEN, because Wrangler reads that second name for
+# deploys too — keeping them separate means rotating one never breaks
+# the other. Create a Workers AI-scoped token in the Cloudflare dashboard
+# (My Profile > API Tokens).
+CLOUDFLARE_ACCOUNT_ID=replace-with-your-cloudflare-account-id
+WORKERS_AI_API_TOKEN=replace-with-a-workers-ai-scoped-api-token

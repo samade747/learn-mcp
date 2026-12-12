@@ -1,0 +1,135 @@
+import { betterAuth } from "better-auth";
+import { jwt, organization } from "better-auth/plugins";
+import { mcp } from "@better-auth/mcp";
+import { cimd } from "@better-auth/cimd";
+import { fetchClientMetadataResource } from "./cimd-fetch";
+import { hashPassword, verifyPassword } from "./password";
+
+type BetterAuthDatabase = Parameters<typeof betterAuth>[0]["database"];
+
+interface BuildAuthOptions {
+  database: BetterAuthDatabase;
+  baseURL: string;
+  secret: string;
+  waitUntil: (promise: Promise<unknown>) => void;
+  /**
+   * Looks up the company (organization) id for a user, for stamping onto
+   * issued access tokens. The *role* is deliberately not looked up here:
+   * index.ts re-checks that fresh from the membership table on every tool
+   * call, so a removal or demotion takes effect immediately, not just on
+   * the next token (book lesson 18.9's "re-check authority at run time").
+   */
+  getOrgIdForUser: (userId: string) => Promise<string | null>;
+}
+
+/**
+ * The Better Auth config shared by the real Worker (auth.ts's createAuth,
+ * backed by D1) and the CLI-only config (auth.cli.ts, backed by a throwaway
+ * local SQLite file just so `npx auth generate` has something to introspect).
+ * Keeping this in one place means the schema the CLI generates always
+ * matches the plugins the deployed server actually runs.
+ */
+function buildAuthOptions({ database, baseURL, secret, waitUntil, getOrgIdForUser }: BuildAuthOptions) {
+  const resource = `${baseURL}/mcp`;
+
+  // The databaseHooks below close over `auth` inside a callback, so they
+  // only run later, on a real sign-up — by then this `const` has long
+  // finished initializing. TypeScript allows the forward reference because
+  // it's inside a function body, not evaluated during initialization.
+  const auth = betterAuth({
+    baseURL,
+    secret,
+    database,
+    // mcp() is the OAuth provider (built on the JWT plugin, which signs its
+    // access tokens). We don't want Better Auth's own session-to-JWT
+    // endpoint or response header, so both are turned off.
+    disabledPaths: ["/token"],
+    // Default scrypt hashing is deliberately slow, which blows Workers'
+    // per-request CPU budget — see password.ts for why PBKDF2 instead.
+    emailAndPassword: { enabled: true, password: { hash: hashPassword, verify: verifyPassword } },
+    advanced: {
+      // Workers don't set X-Forwarded-For, which Better Auth reads by
+      // default for rate limiting; cf-connecting-ip is the real client IP.
+      ipAddress: { ipAddressHeaders: ["cf-connecting-ip"] },
+      backgroundTasks: { handler: waitUntil },
+    },
+    databaseHooks: {
+      user: {
+        create: {
+          // Every new sign-up gets a personal company with themselves as
+          // its admin, so a tool call always has a company and a role to
+          // check — no sign-up is ever "company-less" (book lesson 18.9).
+          after: async (user) => {
+            await auth.api.createOrganization({
+              body: {
+                name: `${user.name || user.email}'s company`,
+                slug: `org-${user.id}`.toLowerCase(),
+                userId: user.id,
+              },
+            });
+          },
+        },
+      },
+    },
+    plugins: [
+      organization({ creatorRole: "admin" }),
+      jwt({ disableSettingJwtHeader: true }),
+      mcp({
+        loginPage: "/sign-in",
+        consentPage: "/consent",
+        resource,
+        // CIMD is the preferred client-registration path (see cimd()
+        // below), but the 2026-07-28 spec still allows Dynamic Client
+        // Registration as a fallback for hosts that haven't moved to CIMD.
+        // Keeping it on gives Claude/ChatGPT a second way to register if
+        // their CIMD path ever has trouble.
+        allowDynamicClientRegistration: true,
+        customAccessTokenClaims: async ({ user }) => {
+          if (!user) return {};
+          const orgId = await getOrgIdForUser(user.id);
+          return orgId ? { orgId } : {};
+        },
+      }),
+      cimd({
+        fetchClientMetadataResource,
+        metadataProfile: "mcp-2026-07-28",
+      }),
+    ],
+  });
+
+  return auth;
+}
+
+export interface AuthEnv {
+  AUTH_DB: D1Database;
+  BETTER_AUTH_SECRET: string;
+  BETTER_AUTH_URL: string;
+}
+
+async function getOrgIdForUser(db: D1Database, userId: string): Promise<string | null> {
+  const row = await db
+    .prepare(`SELECT organizationId FROM member WHERE userId = ? LIMIT 1`)
+    .bind(userId)
+    .first<{ organizationId: string }>();
+  return row?.organizationId ?? null;
+}
+
+/**
+ * Builds a Better Auth instance for one request. Workers have no shared
+ * module-scope state across requests, so this is called fresh each time
+ * (same reasoning as buildServer() in index.ts): the D1 binding only exists
+ * inside a request, and ExecutionContext.waitUntil must belong to the
+ * request it schedules background work for.
+ */
+export function createAuth(env: AuthEnv, ctx: ExecutionContext) {
+  return buildAuthOptions({
+    database: env.AUTH_DB,
+    baseURL: env.BETTER_AUTH_URL,
+    secret: env.BETTER_AUTH_SECRET,
+    waitUntil: (promise) => ctx.waitUntil(promise),
+    getOrgIdForUser: (userId) => getOrgIdForUser(env.AUTH_DB, userId),
+  });
+}
+
+export type Auth = ReturnType<typeof createAuth>;
+export { buildAuthOptions };
