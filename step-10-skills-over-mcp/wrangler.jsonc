@@ -1,0 +1,75 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "learn-mcp-step-10",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-06",
+  "observability": {
+    "enabled": true
+  },
+  // `npm run build:widgets` (a predev/predeploy/pretest hook) bundles each
+  // widgets/<name>/main.tsx into dist/widgets/<name>.html; this rule lets
+  // src/index.ts `import` that file directly as a string, the same way
+  // Workers reads any other text asset at build time.
+  "rules": [{ "type": "Text", "globs": ["**/*.html"], "fallthrough": true }],
+  "d1_databases": [
+    {
+      "binding": "AUTH_DB",
+      "database_name": "learn-mcp-step-10-auth",
+      "database_id": "89204ab5-a500-4af2-99cc-bc0458dc96d2"
+    }
+  ],
+  // Per-company settings cache (prompt 5): tenantKey(ctx, "settings") keys,
+  // cleared on update_company_settings. Neon's company_settings table
+  // stays the source of truth; this just avoids a database round trip on
+  // every get_company_settings call.
+  "kv_namespaces": [
+    {
+      "binding": "SETTINGS_KV",
+      "id": "d6b8dde053594addb2b70f97f1785fdc"
+    }
+  ],
+  // Pools and speeds up the Worker's connections to Neon, as the
+  // least-privilege app_connector role. Query caching is off
+  // (--caching-disabled at creation): every business query depends on the
+  // per-transaction app.tenant_id setting, which isn't part of Hyperdrive's
+  // cache key, so a cached read could hand one company another's rows
+  // (book lesson 19.9). `localConnectionString` is what `wrangler dev`
+  // uses instead, since Hyperdrive's pooling/caching don't apply locally
+  // either way. NOTES.md explains why this step's Neon setup is a fresh
+  // project (`learn-mcp`) rather than a `step-10` branch of step 9's.
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "53e10202ebdc43eea68c35b4b5bc4944"
+    },
+    // A second, dedicated Neon project for the "enterprise" tier (prompt
+    // 4's tenant router): a company's own isolated database behind its own
+    // Hyperdrive config, chosen per request by the `tenants` table, never
+    // by the tool code itself.
+    {
+      "binding": "HYPERDRIVE_ENTERPRISE",
+      "id": "a201569d699a4b3f8ddd38108b71a71c"
+    }
+  ],
+  // The deployed server's own URL. `.dev.vars` overrides this to the local
+  // port during `wrangler dev`, since Better Auth and the MCP resource
+  // identifier both need to match whichever origin is actually serving them.
+  "vars": {
+    "BETTER_AUTH_URL": "https://learn-mcp-step-10.samad-stockroom.workers.dev"
+  },
+  // Used by src/embeddings.ts to call @cf/baai/bge-m3 for search-by-meaning
+  // (step 8). Workers AI's daily free allowance covers bootcamp-size usage.
+  "ai": {
+    "binding": "AI",
+    "remote": true
+  },
+  // Better Auth's dependency tree pulls in both the "zod" and "zod/v4"
+  // subpaths; left alone, esbuild bundles two separate Zod instances and
+  // Better Auth's internal z.lazy() calls crash at startup with
+  // "ZodLazy is not a constructor" because the schema it built with one
+  // copy is checked against the other's classes. Aliasing "zod/v4" to our
+  // own "zod" (v4.6.7, already a dependency) collapses them back to one.
+  "alias": {
+    "zod/v4": "zod"
+  }
+}
