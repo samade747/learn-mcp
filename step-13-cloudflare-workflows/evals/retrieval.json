@@ -1,0 +1,62 @@
+[
+  {
+    "orgId": "org-demo-stockroom",
+    "question": "Can a sales rep approve a 15% discount without a manager?",
+    "expected": { "document": "sales-policy", "line": 2 }
+  },
+  {
+    "orgId": "org-demo-stockroom",
+    "question": "How long after delivery can a customer return something with their receipt?",
+    "expected": { "document": "sales-policy", "line": 4 }
+  },
+  {
+    "orgId": "org-demo-stockroom",
+    "question": "If a customer opens a product and it turns out to be defective, do we refund them or give store credit?",
+    "expected": { "document": "sales-policy", "line": 5 }
+  },
+  {
+    "orgId": "org-demo-stockroom",
+    "question": "What payment terms do brand-new customers get on their very first few orders?",
+    "expected": { "document": "sales-policy", "line": 6 }
+  },
+  {
+    "orgId": "org-demo-stockroom",
+    "question": "Can we take back a cold storage item once the shipping seal has been opened?",
+    "expected": { "document": "sales-policy", "line": 8 }
+  },
+  {
+    "orgId": "org-demo-stockroom",
+    "question": "Do we offer a loyalty rewards program with points for repeat customers?",
+    "expected": "abstain"
+  },
+  {
+    "orgId": "org-enterprise-acme",
+    "question": "Is manager approval required for a 10% discount?",
+    "expected": { "document": "sales-policy", "line": 2 }
+  },
+  {
+    "orgId": "org-enterprise-acme",
+    "question": "What is the return window for an item bought with a receipt?",
+    "expected": { "document": "sales-policy", "line": 4 }
+  },
+  {
+    "orgId": "org-enterprise-acme",
+    "question": "Do defective opened items get a full refund or just store credit?",
+    "expected": { "document": "sales-policy", "line": 5 }
+  },
+  {
+    "orgId": "org-enterprise-acme",
+    "question": "What are the payment terms for a brand-new customer's first order?",
+    "expected": { "document": "sales-policy", "line": 6 }
+  },
+  {
+    "orgId": "org-enterprise-acme",
+    "question": "Can a customer return a cold-storage product after opening it?",
+    "expected": { "document": "sales-policy", "line": 8 }
+  },
+  {
+    "orgId": "org-enterprise-acme",
+    "question": "Can customers pay their invoices using cryptocurrency?",
+    "expected": "abstain"
+  }
+]

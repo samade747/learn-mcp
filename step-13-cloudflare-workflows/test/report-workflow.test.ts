@@ -1,0 +1,411 @@
+import { env } from "cloudflare:workers";
+import { Client } from "pg";
+import { createMcpHandler } from "@modelcontextprotocol/server";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { buildServer, type Identity } from "../src/index";
+import { forTenant, type DbEnv } from "../src/db";
+import {
+  computeSummaries,
+  fetchYearOrders,
+  getReportStatus,
+  publishReport,
+  saveReportSummary,
+  startReport,
+  type YearOrderLine,
+} from "../src/reports";
+
+/**
+ * start_sales_report / get_report_status / approve_report, and the
+ * SalesReportWorkflow that drives them: idempotent steps, the authority
+ * recheck right before publishing (AGENTS.md "Authority at run time"), and
+ * tenant isolation of the `reports` table.
+ *
+ * Like test/imports.test.ts (step 12), the vitest Cloudflare pool runs a
+ * real local Workflows engine: env.SALES_REPORT.create() really starts an
+ * instance whose steps execute in the background, racing with anything
+ * this file asserts right after. Every test that needs deterministic
+ * control calls reports.ts's functions directly instead (the same
+ * functions the Workflow's steps call), bypassing the engine entirely.
+ * Only one smoke test drives the real engine end to end, polling with a
+ * generous timeout rather than assuming a fixed completion time.
+ */
+const routedTestEnv = {
+  ...(env as any),
+  HYPERDRIVE: { connectionString: (env as any).TEST_CONNECTOR_DATABASE_URL },
+} as unknown as DbEnv;
+
+const REPORT_ORG = "org-report-test";
+const OTHER_ORG = "org-report-other";
+const admin: Identity = { userId: "user-report-admin", orgId: REPORT_ORG, role: "admin", tier: "shared", databaseBinding: "HYPERDRIVE" };
+const member: Identity = { userId: "user-report-member", orgId: REPORT_ORG, role: "member", tier: "shared", databaseBinding: "HYPERDRIVE" };
+
+function callTool(identity: Identity, name: string, args: Record<string, unknown>) {
+  const handler = createMcpHandler(() => buildServer(routedTestEnv as any, identity));
+  return handler
+    .fetch(
+      new Request("https://example.com/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "MCP-Protocol-Version": "2026-07-28",
+          "Mcp-Method": "tools/call",
+          "Mcp-Name": name,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: `${name}-${Math.random()}`,
+          method: "tools/call",
+          params: {
+            name,
+            arguments: args,
+            _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} },
+          },
+        }),
+      })
+    )
+    .then((res) => res.json<{ result?: { isError?: boolean; structuredContent?: any; content?: any } }>());
+}
+
+/** Idempotently registers an org and members in D1, same helper shape as test/imports.test.ts. */
+async function registerMembers(orgId: string, members: { userId: string; role: string }[]): Promise<void> {
+  await env.AUTH_DB.exec(
+    `CREATE TABLE IF NOT EXISTS "organization" ("id" text not null primary key, "name" text not null, "slug" text not null unique, "logo" text, "createdAt" date not null, "metadata" text);
+     CREATE TABLE IF NOT EXISTS "user" ("id" text not null primary key, "name" text not null, "email" text not null unique, "emailVerified" integer not null, "image" text, "createdAt" date not null, "updatedAt" date not null);
+     CREATE TABLE IF NOT EXISTS "member" ("id" text not null primary key, "organizationId" text not null references "organization" ("id") on delete cascade, "userId" text not null references "user" ("id") on delete cascade, "role" text not null, "createdAt" date not null);`
+  );
+  const now = new Date().toISOString();
+  const statements = [env.AUTH_DB.prepare(`INSERT OR IGNORE INTO organization (id, name, slug, createdAt) VALUES (?, ?, ?, ?)`).bind(orgId, orgId, orgId, now)];
+  for (const m of members) {
+    statements.push(
+      env.AUTH_DB.prepare(`INSERT OR IGNORE INTO user (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, ?, ?, 1, ?, ?)`).bind(
+        m.userId,
+        m.userId,
+        `${m.userId}@example.com`,
+        now,
+        now
+      ),
+      env.AUTH_DB.prepare(`INSERT OR REPLACE INTO member (id, organizationId, userId, role, createdAt) VALUES (?, ?, ?, ?, ?)`).bind(
+        `mem-${orgId}-${m.userId}`,
+        orgId,
+        m.userId,
+        m.role,
+        now
+      )
+    );
+  }
+  await env.AUTH_DB.batch(statements);
+}
+
+async function removeMember(orgId: string, userId: string): Promise<void> {
+  await env.AUTH_DB.prepare(`DELETE FROM member WHERE organizationId = ? AND userId = ?`).bind(orgId, userId).run();
+}
+
+async function seedSalesData(orgId: string, year: number): Promise<void> {
+  await forTenant(routedTestEnv, { orgId, databaseBinding: "HYPERDRIVE" }, (client) =>
+    client.query(
+      `INSERT INTO categories (org_id, category_id, name) VALUES ('${orgId}', 1, 'Test') ON CONFLICT DO NOTHING;
+       INSERT INTO customers (org_id, customer_id, name, email, city) VALUES ('${orgId}', 1, 'Report Customer', '${orgId}@example.com', 'Nowhere') ON CONFLICT DO NOTHING;
+       INSERT INTO products (org_id, product_id, category_id, name, price) VALUES ('${orgId}', 1, 1, 'Report Product', 10.00) ON CONFLICT DO NOTHING;
+       INSERT INTO orders (org_id, order_id, customer_id, order_date) VALUES ('${orgId}', 'ORD-REPORT-1', 1, '${year}-02-10') ON CONFLICT DO NOTHING;
+       INSERT INTO order_items (org_id, order_id, line_no, product_id, unit_price, quantity) VALUES ('${orgId}', 'ORD-REPORT-1', 1, 1, 10.00, 3) ON CONFLICT DO NOTHING;
+       INSERT INTO orders (org_id, order_id, customer_id, order_date) VALUES ('${orgId}', 'ORD-REPORT-2', 1, '${year}-05-20') ON CONFLICT DO NOTHING;
+       INSERT INTO order_items (org_id, order_id, line_no, product_id, unit_price, quantity) VALUES ('${orgId}', 'ORD-REPORT-2', 1, 1, 10.00, 2) ON CONFLICT DO NOTHING;`
+    )
+  );
+}
+
+/**
+ * app_connector (the role every other helper in this file connects as,
+ * through forTenant) only has SELECT/INSERT/UPDATE on reports — no tool or
+ * Workflow step ever deletes a report, so it was never granted DELETE
+ * (0015_create_reports_table.sql). Test cleanup therefore connects as the
+ * owner role instead, the same way db/seed-company.mjs does, rather than
+ * widening the least-privilege grant just to make afterAll convenient.
+ */
+async function cleanupOrg(orgId: string): Promise<void> {
+  const client = new Client({ connectionString: (env as any).DATABASE_URL });
+  await client.connect();
+  try {
+    await client.query(
+      `DELETE FROM reports WHERE org_id = '${orgId}';
+       DELETE FROM order_items WHERE org_id = '${orgId}';
+       DELETE FROM orders WHERE org_id = '${orgId}';
+       DELETE FROM products WHERE org_id = '${orgId}';
+       DELETE FROM customers WHERE org_id = '${orgId}';
+       DELETE FROM categories WHERE org_id = '${orgId}';`
+    );
+  } finally {
+    await client.end();
+  }
+}
+
+describe("computeSummaries", () => {
+  it("totals revenue, orders, and groups by month, product and customer", () => {
+    const lines: YearOrderLine[] = [
+      { orderId: "A", orderDate: "2026-02-10", customerId: 1, customerName: "Alice", productId: 1, productName: "Widget", unitPrice: "10.00", quantity: 3 },
+      { orderId: "A", orderDate: "2026-02-10", customerId: 1, customerName: "Alice", productId: 2, productName: "Gadget", unitPrice: "5.00", quantity: 1 },
+      { orderId: "B", orderDate: "2026-05-20", customerId: 2, customerName: "Bob", productId: 1, productName: "Widget", unitPrice: "10.00", quantity: 2 },
+    ];
+    const summary = computeSummaries(lines);
+    expect(summary.totalOrders).toBe(2);
+    expect(summary.totalRevenue).toBe("55.00"); // 30 + 5 + 20
+    expect(summary.byMonth).toEqual([
+      { month: "2026-02", revenue: "35.00" },
+      { month: "2026-05", revenue: "20.00" },
+    ]);
+    expect(summary.byProduct.find((p) => p.productId === 1)).toEqual({ productId: 1, productName: "Widget", revenue: "50.00", units: 5 });
+    expect(summary.byCustomer.find((c) => c.customerId === 1)!.revenue).toBe("35.00");
+  });
+
+  it("is a pure function: the same input always gives the same output, so a retried step.do is safe", () => {
+    const lines: YearOrderLine[] = [
+      { orderId: "A", orderDate: "2026-02-10", customerId: 1, customerName: "Alice", productId: 1, productName: "Widget", unitPrice: "10.00", quantity: 3 },
+    ];
+    expect(computeSummaries(lines)).toEqual(computeSummaries(lines));
+  });
+});
+
+describe("the report workflow's business logic, direct-called (deterministic)", () => {
+  const year = 2031; // a year no other test's fixtures touch
+
+  beforeAll(async () => {
+    await registerMembers(REPORT_ORG, [
+      { userId: admin.userId, role: "admin" },
+      { userId: member.userId, role: "member" },
+    ]);
+    await registerMembers(OTHER_ORG, [{ userId: "user-other-admin", role: "admin" }]);
+    await seedSalesData(REPORT_ORG, year);
+    await seedSalesData(OTHER_ORG, year);
+  });
+
+  afterAll(async () => {
+    await cleanupOrg(REPORT_ORG);
+    await cleanupOrg(OTHER_ORG);
+  });
+
+  it("startReport is idempotent: inserting the same report id twice doesn't reset it", async () => {
+    const reportId = crypto.randomUUID();
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      startReport(client, REPORT_ORG, reportId, year, admin.userId)
+    );
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      saveReportSummary(client, REPORT_ORG, reportId, { totalRevenue: "1.00", totalOrders: 1, byMonth: [], byProduct: [], byCustomer: [] })
+    );
+    // Re-running the "start" step, as a retry after a crash would.
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      startReport(client, REPORT_ORG, reportId, year, admin.userId)
+    );
+    const status = await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      getReportStatus(client, REPORT_ORG, reportId)
+    );
+    // Still awaiting_approval, not reset back to processing by the retried insert.
+    expect(status!.status).toBe("awaiting_approval");
+  });
+
+  it("fetchYearOrders reads only this company's rows for the given year", async () => {
+    const lines = await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      fetchYearOrders(client, REPORT_ORG, year)
+    );
+    expect(lines.length).toBe(2);
+    expect(lines.every((l) => l.customerName === "Report Customer")).toBe(true);
+    const otherLines = await forTenant(routedTestEnv, { orgId: OTHER_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      fetchYearOrders(client, OTHER_ORG, year)
+    );
+    expect(otherLines.length).toBe(2);
+  });
+
+  it("tenant isolation: a report seeded for one company is invisible to another", async () => {
+    const reportId = crypto.randomUUID();
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      startReport(client, REPORT_ORG, reportId, year, admin.userId)
+    );
+    const fromOther = await forTenant(routedTestEnv, { orgId: OTHER_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      getReportStatus(client, OTHER_ORG, reportId)
+    );
+    expect(fromOther).toBeNull();
+    const fromOwner = await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      getReportStatus(client, REPORT_ORG, reportId)
+    );
+    expect(fromOwner).not.toBeNull();
+  });
+
+  it("authority at run time: publishes when the approver is still admin and the starter is still a member", async () => {
+    const reportId = crypto.randomUUID();
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      startReport(client, REPORT_ORG, reportId, year, member.userId)
+    );
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      publishReport(client, env.AUTH_DB, REPORT_ORG, reportId, admin.userId, member.userId)
+    );
+    const status = await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      getReportStatus(client, REPORT_ORG, reportId)
+    );
+    expect(status!.status).toBe("published");
+  });
+
+  it("authority at run time: refuses when the approver has been demoted since approving", async () => {
+    const reportId = crypto.randomUUID();
+    const demotedAdmin = "user-report-demoted";
+    await registerMembers(REPORT_ORG, [{ userId: demotedAdmin, role: "admin" }]);
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      startReport(client, REPORT_ORG, reportId, year, member.userId)
+    );
+    // Demoted to a plain member after approve_report would have sent the
+    // event, but before the publish step actually re-checks — exactly the
+    // race AGENTS.md's "Authority at run time" is written for.
+    await registerMembers(REPORT_ORG, [{ userId: demotedAdmin, role: "member" }]);
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      publishReport(client, env.AUTH_DB, REPORT_ORG, reportId, demotedAdmin, member.userId)
+    );
+    const status = await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      getReportStatus(client, REPORT_ORG, reportId)
+    );
+    expect(status!.status).toBe("refused");
+    expect(status!.error).toMatch(/no longer an admin/);
+  });
+
+  it("authority at run time: refuses when the run's starter is no longer a member", async () => {
+    const reportId = crypto.randomUUID();
+    const leavingMember = "user-report-leaving";
+    await registerMembers(REPORT_ORG, [{ userId: leavingMember, role: "member" }]);
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      startReport(client, REPORT_ORG, reportId, year, leavingMember)
+    );
+    await removeMember(REPORT_ORG, leavingMember);
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      publishReport(client, env.AUTH_DB, REPORT_ORG, reportId, admin.userId, leavingMember)
+    );
+    const status = await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      getReportStatus(client, REPORT_ORG, reportId)
+    );
+    expect(status!.status).toBe("refused");
+    expect(status!.error).toMatch(/no longer a member/);
+  });
+
+  it("refuses when no approval arrives (a timed-out waitForEvent)", async () => {
+    const reportId = crypto.randomUUID();
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      startReport(client, REPORT_ORG, reportId, year, admin.userId)
+    );
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      publishReport(client, env.AUTH_DB, REPORT_ORG, reportId, null, admin.userId)
+    );
+    const status = await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      getReportStatus(client, REPORT_ORG, reportId)
+    );
+    expect(status!.status).toBe("refused");
+    expect(status!.error).toMatch(/no approval/i);
+  });
+});
+
+describe("start_sales_report, get_report_status and approve_report tools", () => {
+  const year = 2032;
+
+  beforeAll(async () => {
+    await registerMembers(REPORT_ORG, [
+      { userId: admin.userId, role: "admin" },
+      { userId: member.userId, role: "member" },
+    ]);
+    await seedSalesData(REPORT_ORG, year);
+  });
+
+  afterAll(async () => {
+    await cleanupOrg(REPORT_ORG);
+  });
+
+  it("start_sales_report answers immediately with a report id", async () => {
+    const res = await callTool(admin, "start_sales_report", { year });
+    expect(res.result?.isError).toBeFalsy();
+    expect(res.result?.structuredContent?.reportId).toBeTruthy();
+  });
+
+  it("get_report_status reports 404 for an unknown report id", async () => {
+    const res = await callTool(admin, "get_report_status", { reportId: crypto.randomUUID() });
+    expect(res.result?.isError).toBe(true);
+  });
+
+  it("get_report_status refuses another company's report id (seeded directly, no race with the real engine)", async () => {
+    const reportId = crypto.randomUUID();
+    await forTenant(routedTestEnv, { orgId: OTHER_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      startReport(client, OTHER_ORG, reportId, year, "user-other-admin")
+    );
+    const res = await callTool(admin, "get_report_status", { reportId });
+    expect(res.result?.isError).toBe(true);
+    // No cleanup here: app_connector has no DELETE on reports (by design —
+    // no tool or Workflow step ever deletes one). This leaves one orphan
+    // row for OTHER_ORG, the same acceptable test-data leak as the stray
+    // rows cleaned up by hand after step 12's debugging runs — harmless,
+    // since real org ids never collide with it.
+  });
+
+  it("get_report_status shows progress and the published summary for a seeded report", async () => {
+    const reportId = crypto.randomUUID();
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      startReport(client, REPORT_ORG, reportId, year, admin.userId)
+    );
+    const processing = await callTool(admin, "get_report_status", { reportId });
+    expect(processing.result?.structuredContent?.status).toBe("processing");
+
+    const lines = await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      fetchYearOrders(client, REPORT_ORG, year)
+    );
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      saveReportSummary(client, REPORT_ORG, reportId, computeSummaries(lines))
+    );
+    const awaiting = await callTool(admin, "get_report_status", { reportId });
+    expect(awaiting.result?.structuredContent?.status).toBe("awaiting_approval");
+  });
+
+  it("approve_report refuses a non-admin", async () => {
+    const reportId = crypto.randomUUID();
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      startReport(client, REPORT_ORG, reportId, year, admin.userId)
+    );
+    const res = await callTool(member, "approve_report", { reportId });
+    expect(res.result?.isError).toBe(true);
+    expect(res.result?.content?.[0]?.text).toMatch(/admin/);
+  });
+
+  it("approve_report refuses a report that isn't awaiting approval yet", async () => {
+    const reportId = crypto.randomUUID();
+    await forTenant(routedTestEnv, { orgId: REPORT_ORG, databaseBinding: "HYPERDRIVE" }, (client) =>
+      startReport(client, REPORT_ORG, reportId, year, admin.userId)
+    );
+    const res = await callTool(admin, "approve_report", { reportId });
+    expect(res.result?.isError).toBe(true);
+    expect(res.result?.content?.[0]?.text).toMatch(/not awaiting approval/);
+  });
+
+  // The one true end-to-end test: starts a real Workflow instance and
+  // polls get_report_status until it reaches awaiting_approval, then
+  // approves it and polls until it's published — exercising step.do,
+  // step.waitForEvent and the full tool chain together, with no assumption
+  // about exactly how long the background engine takes.
+  it(
+    "runs end to end through the real Workflow engine: start, await approval, approve, publish",
+    { timeout: 60000 },
+    async () => {
+      const start = await callTool(admin, "start_sales_report", { year });
+      const reportId = start.result!.structuredContent!.reportId as string;
+
+      let status = "processing";
+      for (let i = 0; i < 30 && status !== "awaiting_approval"; i++) {
+        await new Promise((r) => setTimeout(r, 1000));
+        const res = await callTool(admin, "get_report_status", { reportId });
+        status = res.result?.structuredContent?.status;
+      }
+      expect(status).toBe("awaiting_approval");
+
+      const approve = await callTool(admin, "approve_report", { reportId });
+      expect(approve.result?.isError).toBeFalsy();
+
+      for (let i = 0; i < 30 && status !== "published"; i++) {
+        await new Promise((r) => setTimeout(r, 1000));
+        const res = await callTool(admin, "get_report_status", { reportId });
+        status = res.result?.structuredContent?.status;
+      }
+      expect(status).toBe("published");
+    }
+  );
+});

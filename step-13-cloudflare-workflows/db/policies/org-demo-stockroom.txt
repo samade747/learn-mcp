@@ -1,0 +1,8 @@
+1. Standard discounts up to 10% may be approved by any sales rep without manager sign-off.
+2. Discounts between 10% and 20% require manager approval before the order is placed.
+3. Discounts above 20% require the finance director's approval and must be logged in the deal file.
+4. Returns are accepted within 30 days of delivery with a valid receipt.
+5. Opened items may only be returned if defective, and a store credit is issued rather than a refund.
+6. New customers are offered net-15 payment terms for their first three orders.
+7. Established customers in good standing may request net-30 payment terms.
+8. Cold-storage items are non-returnable once the shipping seal has been broken.
