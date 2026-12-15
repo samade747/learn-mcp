@@ -1,0 +1,1144 @@
+import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
+import { SkillsExtension } from "@modelcontextprotocol/server/ext/skills";
+import { z } from "zod";
+import { requireMcpAuth } from "@better-auth/mcp";
+import { registerAppTool, registerAppResource, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
+import { createAuth, type AuthEnv } from "./auth";
+import { renderAcceptInvitationPage, renderConsentPage, renderSignInPage } from "./pages";
+import { forTenant, withTenantConnection, type DbEnv } from "./db";
+import { getTierAndBinding, resolveTenant, tenantKey, tenantObjectName, type TenantContext, type TenantEnv } from "./tenant";
+import { UserState } from "./user-state";
+import { getCompanySettings, updateCompanySettings, type CompanySettings } from "./settings";
+import { updateCompanyPlaybook, PLAYBOOK_FIELD_MAX_LENGTH } from "./playbook";
+import { createSkillsSource } from "./skills";
+import { embed } from "./embeddings";
+import { parsePolicyDocument } from "./policy-parser";
+import { SIMILARITY_THRESHOLD, findProducts, replacePolicyDocument, searchSalesPolicy } from "./search";
+import {
+  BUSINESS_QUESTION_IDS,
+  BUSINESS_QUESTIONS,
+  COMPARABLE_QUESTION_IDS,
+  answerBusinessQuestion,
+  compareDesigns,
+  createOrder,
+  describeSchema,
+  getSalesSummary,
+  listOrderFormOptions,
+  listOrders,
+  type BusinessQuestionId,
+  type ComparableQuestionId,
+} from "./sales";
+import {
+  failImportBatch,
+  getImportStatus,
+  parseImportCsv,
+  processImportBatch,
+  refuseImport,
+  startImport,
+  type ImportBatchMessage,
+} from "./imports";
+// Built by `npm run build:widgets` (predev/predeploy/pretest — scripts/build-widgets.mjs)
+// from widgets/<name>/main.tsx into a self-contained HTML string; the "Text"
+// rule in wrangler.jsonc is what lets this import pull in raw file content.
+import ordersTableWidget from "../dist/widgets/orders-table.html";
+import salesChartWidget from "../dist/widgets/sales-chart.html";
+import orderFormWidget from "../dist/widgets/order-form.html";
+
+// Wrangler requires a Durable Object class to be exported from the Worker's
+// main module (this file, per wrangler.jsonc's "main") — re-exporting it
+// from where it's actually defined (src/user-state.ts) satisfies that
+// without moving the class itself here.
+export { UserState };
+
+interface Env extends AuthEnv, DbEnv, TenantEnv {
+  // The dedicated "enterprise" tier's own database — optional in the type
+  // because only a server with at least one dedicated-tier company binds
+  // it, but forTenant() looks it up by name, not by this field directly.
+  HYPERDRIVE_ENTERPRISE?: Hyperdrive;
+  // Per-company settings cache, keyed by tenantKey(ctx, "settings").
+  SETTINGS_KV: KVNamespace;
+  // Embeds text for search_sales_policy and find_products (src/embeddings.ts).
+  AI: Ai;
+  // One object per signed-in user (step 11), named by tenantObjectName —
+  // never by tool input. Holds a draft order and this user's rate-limit
+  // counter; see src/user-state.ts.
+  USER_STATE: DurableObjectNamespace<UserState>;
+  // "test" selects the deterministic embedder (no network); unset or any
+  // other value uses the real bge-m3 model. Only scripts/test.mjs sets
+  // this, so `npm run dev` and the deployed Worker always use the real
+  // model — a passage embedded with one and searched with the other would
+  // never match, since embeddings from different models aren't comparable.
+  EMBEDDINGS_MODE?: string;
+  // Producer and consumer binding (step 12) for bulk_import_orders: the
+  // tool sends batches of CSV rows here and answers immediately with an
+  // import id; the same Worker's queue() handler below consumes them.
+  ORDER_IMPORTS: Queue<ImportBatchMessage>;
+}
+
+/**
+ * The step 6 name for a request's tenant context, kept so existing tests
+ * and tool handlers don't all need renaming — see src/tenant.ts for what
+ * it actually resolves and why.
+ */
+export type Identity = TenantContext;
+
+/**
+ * This user's own UserState object — named from the verified company and
+ * user ids (tenantObjectName), never from anything a tool's caller could
+ * pass in, so there's no argument a tool input could carry to reach
+ * another user's draft or rate limit.
+ */
+function getUserState(env: Env, identity: Pick<Identity, "orgId" | "userId">) {
+  return env.USER_STATE.get(env.USER_STATE.idFromName(tenantObjectName(identity)));
+}
+
+/**
+ * Checked at the start of every write tool (step 11 README, prompt 5):
+ * at most 20 write-tool calls per signed-in user per minute, enforced by
+ * that user's own UserState object. Returns a tool result to return
+ * immediately when the limit is hit, or null to proceed.
+ */
+async function enforceRateLimit(env: Env, identity: Identity) {
+  const result = await getUserState(env, identity).checkRateLimit();
+  if (result.allowed) return null;
+  return {
+    isError: true as const,
+    content: [
+      {
+        type: "text" as const,
+        text: `429: rate limit exceeded (20 write calls per minute per user). Try again in ${result.retryAfterSeconds}s.`,
+      },
+    ],
+  };
+}
+
+function draftToStructured(draft: { customerId: number | null; items: { productId: number; quantity: number }[]; updatedAt: number | null }) {
+  return { ...draft, updatedAt: draft.updatedAt === null ? null : new Date(draft.updatedAt).toISOString() };
+}
+
+/**
+ * Cloudflare may run many copies of this Worker at once, and the 2026-07-28
+ * MCP spec carries no session between requests, so this factory runs again
+ * on every single request, building a brand-new McpServer each time.
+ */
+export function buildServer(env: Env, identity: Identity) {
+  const server = new McpServer({ name: "learn-mcp-step-12", version: "1.0.0" });
+
+  // Three widgets (step 9): a table, a chart and a form, each a self-contained
+  // React bundle with no runtime network fetch of its own, so it works the
+  // same whether the host renders it or (as any non-apps host does) just
+  // shows the tool's plain-text content instead.
+  registerAppResource(server, "Orders Table", "ui://widgets/orders-table.html", {}, async () => ({
+    contents: [{ uri: "ui://widgets/orders-table.html", mimeType: RESOURCE_MIME_TYPE, text: ordersTableWidget }],
+  }));
+  registerAppResource(server, "Sales Chart", "ui://widgets/sales-chart.html", {}, async () => ({
+    contents: [{ uri: "ui://widgets/sales-chart.html", mimeType: RESOURCE_MIME_TYPE, text: salesChartWidget }],
+  }));
+  registerAppResource(server, "Order Form", "ui://widgets/order-form.html", {}, async () => ({
+    contents: [{ uri: "ui://widgets/order-form.html", mimeType: RESOURCE_MIME_TYPE, text: orderFormWidget }],
+  }));
+
+  // Skills over MCP (step 10): one shared monthly-sales-review skill plus
+  // this caller's own company-playbook skill, both served through the one
+  // SkillSource in src/skills.ts. The extension already defaults skills/list,
+  // skills/get and skill-file reads to cacheScope "private" (SkillsOptions'
+  // default), which is what per-company content needs — no cache hint to set.
+  new SkillsExtension({ source: createSkillsSource(env, identity) }).attach(server);
+
+  server.registerTool(
+    "describe_schema",
+    {
+      title: "Describe the sales schema",
+      description:
+        "Describe the normalized sales tables (customers, categories, products, orders, order_items): their columns, primary keys and foreign keys, plus how many rows your company has in each. Use this when the user asks how the data is organized, or before explaining a design decision.",
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        tables: z.array(
+          z.object({
+            name: z.string(),
+            rowCount: z.number(),
+            columns: z.array(z.object({ name: z.string(), type: z.string(), nullable: z.boolean() })),
+            primaryKey: z.array(z.string()),
+            foreignKeys: z.array(
+              z.object({ column: z.string(), referencesTable: z.string(), referencesColumn: z.string() })
+            ),
+          })
+        ),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      const tables = await forTenant(env, identity, (client) => describeSchema(client, identity.orgId));
+      // Some MCP clients only pass a tool's `content` text to the model and
+      // use `structuredContent` purely for UI rendering — so the text here
+      // has to carry the actual data, not just a count, or the model never
+      // sees it.
+      const summary = tables.map((t) => `${t.name} (${t.rowCount} rows)`).join(", ");
+      return {
+        content: [{ type: "text", text: `${tables.length} tables: ${summary}.` }],
+        structuredContent: { tables },
+      };
+    }
+  );
+
+  server.registerTool(
+    "answer_business_question",
+    {
+      title: "Answer a business question",
+      description:
+        "Answer one of ten named questions about your company's sales (for example monthly_revenue, top_products or best_customers) with a fixed, parameterized query scoped to your company. Use this for 'who/what/when' sales questions instead of guessing.",
+      inputSchema: z.object({
+        question: z.enum(BUSINESS_QUESTION_IDS).describe(
+          `Which question to answer: ${BUSINESS_QUESTION_IDS.map((id) => `${id} (${BUSINESS_QUESTIONS[id].description})`).join("; ")}`
+        ),
+      }),
+      outputSchema: z.object({ question: z.enum(BUSINESS_QUESTION_IDS), rows: z.array(z.record(z.string(), z.any())) }),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ question }: { question: BusinessQuestionId }) => {
+      const rows = await forTenant(env, identity, (client) => answerBusinessQuestion(client, identity.orgId, question));
+      // See the describe_schema comment above: the text must carry the data
+      // itself, not just a count, for clients that don't forward
+      // structuredContent to the model.
+      return {
+        content: [{ type: "text", text: `${rows.length} row(s) for "${question}":\n${JSON.stringify(rows)}` }],
+        structuredContent: { question, rows },
+      };
+    }
+  );
+
+  server.registerTool(
+    "compare_designs",
+    {
+      title: "Compare the flat spreadsheet to the normalized design",
+      description:
+        "Run one of four questions (best_customers, top_cities, revenue_by_category, monthly_revenue) against both the original flat spreadsheet and the normalized tables, and show where the two disagree. Use this when the user asks why normalization matters, or wants to see an anomaly for themselves.",
+      inputSchema: z.object({ question: z.enum(COMPARABLE_QUESTION_IDS) }),
+      outputSchema: z.object({
+        question: z.enum(COMPARABLE_QUESTION_IDS),
+        flat: z.array(z.record(z.string(), z.any())),
+        normalized: z.array(z.record(z.string(), z.any())),
+        matches: z.boolean(),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ question }: { question: ComparableQuestionId }) => {
+      const { flat, normalized } = await forTenant(env, identity, (client) => compareDesigns(client, identity.orgId, question));
+      const matches = JSON.stringify(flat) === JSON.stringify(normalized);
+      // See the describe_schema comment above: include the actual rows in
+      // the text, not just the verdict.
+      const verdict = matches
+        ? `The flat spreadsheet and the normalized tables agree on "${question}".`
+        : `The flat spreadsheet and the normalized tables disagree on "${question}" — the flat version has no stable customer identity, so it miscounts.`;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `${verdict}\nflat: ${JSON.stringify(flat)}\nnormalized: ${JSON.stringify(normalized)}`,
+          },
+        ],
+        structuredContent: { question, flat, normalized, matches },
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    "list_orders",
+    {
+      title: "List orders",
+      description:
+        "List your company's orders, newest first, with optional filters (customer, product, date range) and cursor pagination. Pass the previous result's nextCursor to get the next page; a null nextCursor means you've reached the end. Shows an interactive orders table.",
+      _meta: { ui: { resourceUri: "ui://widgets/orders-table.html" } },
+      inputSchema: z.object({
+        customerId: z.number().int().optional().describe("Only orders for this customer."),
+        productId: z.number().int().optional().describe("Only orders that include this product."),
+        dateFrom: z.string().optional().describe("Only orders on or after this date (YYYY-MM-DD)."),
+        dateTo: z.string().optional().describe("Only orders on or before this date (YYYY-MM-DD)."),
+        cursor: z.string().optional().describe("From a previous call's nextCursor, to continue paging."),
+        limit: z.number().int().min(1).max(100).optional().describe("Page size, 1-100 (default 20)."),
+      }),
+      outputSchema: z.object({
+        orders: z.array(
+          z.object({
+            orderId: z.string(),
+            orderDate: z.string(),
+            customerId: z.number(),
+            customerName: z.string(),
+            total: z.string(),
+          })
+        ),
+        nextCursor: z.string().nullable(),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async (filter) => {
+      const { orders, nextCursor } = await forTenant(env, identity, (client) => listOrders(client, identity.orgId, filter));
+      // See the describe_schema comment above: include the orders and the
+      // cursor itself in the text, or a client that only forwards `content`
+      // to the model can't page through results at all.
+      return {
+        content: [
+          {
+            type: "text",
+            text: `${orders.length} order(s)${nextCursor ? ", more available" : ", end of results"}:\n${JSON.stringify(orders)}\nnextCursor: ${nextCursor ?? "null"}`,
+          },
+        ],
+        structuredContent: { orders, nextCursor },
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    "get_sales_summary",
+    {
+      title: "Get a sales summary",
+      description: "Totals for your company's sales, grouped by month, product or customer. Shows an interactive bar chart.",
+      _meta: { ui: { resourceUri: "ui://widgets/sales-chart.html" } },
+      inputSchema: z.object({ groupBy: z.enum(["month", "product", "customer"]) }),
+      outputSchema: z.object({
+        groupBy: z.enum(["month", "product", "customer"]),
+        rows: z.array(z.record(z.string(), z.any())),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ groupBy }: { groupBy: "month" | "product" | "customer" }) => {
+      const rows = await forTenant(env, identity, (client) => getSalesSummary(client, identity.orgId, groupBy));
+      // See the describe_schema comment above: include the rows themselves.
+      return {
+        content: [{ type: "text", text: `${rows.length} row(s), grouped by ${groupBy}:\n${JSON.stringify(rows)}` }],
+        structuredContent: { groupBy, rows },
+      };
+    }
+  );
+
+  server.registerTool(
+    "create_order",
+    {
+      title: "Create an order",
+      description:
+        "Create a new order for one of your company's customers, with one or more line items. Copies each product's current price into the order — later catalog price changes never rewrite what was actually charged.",
+      inputSchema: z.object({
+        customerId: z.number().int().describe("The customer placing the order."),
+        items: z
+          .array(
+            z.object({
+              productId: z.number().int(),
+              quantity: z.number().int().min(1),
+            })
+          )
+          .min(1)
+          .describe("One or more line items."),
+      }),
+      outputSchema: z.object({
+        orderId: z.string(),
+        orderDate: z.string(),
+        total: z.string(),
+        items: z.array(
+          z.object({ productId: z.number(), productName: z.string(), unitPrice: z.string(), quantity: z.number() })
+        ),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    async (input) => {
+      const limited = await enforceRateLimit(env, identity);
+      if (limited) return limited;
+      try {
+        const order = await forTenant(env, identity, (client) => createOrder(client, identity.orgId, input));
+        // See the describe_schema comment above: include the line items.
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Created order ${order.orderId} on ${order.orderDate}, total ${order.total}:\n${JSON.stringify(order.items)}`,
+            },
+          ],
+          structuredContent: order,
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: err instanceof Error ? err.message : "Could not create the order." }],
+        };
+      }
+    }
+  );
+
+  registerAppTool(
+    server,
+    "new_order_form",
+    {
+      title: "New order form",
+      description:
+        "Open an interactive form to create a new order: pick a customer, add one or more products and quantities, then submit. The form calls create_order itself once you submit it.",
+      _meta: { ui: { resourceUri: "ui://widgets/order-form.html" } },
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        customers: z.array(z.object({ customerId: z.number(), name: z.string() })),
+        products: z.array(z.object({ productId: z.number(), name: z.string(), price: z.string() })),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      const options = await forTenant(env, identity, (client) => listOrderFormOptions(client, identity.orgId));
+      return {
+        content: [{ type: "text", text: JSON.stringify(options) }],
+        structuredContent: options,
+      };
+    }
+  );
+
+  // Step 11: a draft order built over several tool calls, kept in this
+  // user's own UserState object (never in Worker memory — AGENTS.md).
+  // add_to_draft/clear_draft/submit_draft are write tools (they check the
+  // rate limit); view_draft only reads the object, so it doesn't.
+  const draftOutputSchema = z.object({
+    customerId: z.number().int().nullable(),
+    items: z.array(z.object({ productId: z.number().int(), quantity: z.number().int() })),
+    updatedAt: z.string().nullable().describe("ISO timestamp of the last change, or null if the draft is empty."),
+  });
+
+  server.registerTool(
+    "add_to_draft",
+    {
+      title: "Add to draft order",
+      description:
+        "Add a product and quantity to your in-progress draft order, building it up over several calls. Repeating a product adds to its quantity rather than duplicating the line. Pass customerId to set (or change) which customer this draft is for.",
+      inputSchema: z.object({
+        productId: z.number().int(),
+        quantity: z.number().int().min(1),
+        customerId: z.number().int().optional().describe("Sets the draft's customer; omit to leave it as already set."),
+      }),
+      outputSchema: draftOutputSchema,
+      annotations: { readOnlyHint: false, idempotentHint: false },
+    },
+    async ({ productId, quantity, customerId }) => {
+      const limited = await enforceRateLimit(env, identity);
+      if (limited) return limited;
+      const draft = await getUserState(env, identity).addToDraft(productId, quantity, customerId);
+      return {
+        content: [{ type: "text", text: `Draft now has ${draft.items.length} line(s): ${JSON.stringify(draft.items)}` }],
+        structuredContent: draftToStructured(draft),
+      };
+    }
+  );
+
+  server.registerTool(
+    "view_draft",
+    {
+      title: "View draft order",
+      description: "Show your in-progress draft order: its customer (if set) and line items, before you submit it.",
+      inputSchema: z.object({}),
+      outputSchema: draftOutputSchema,
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      const draft = await getUserState(env, identity).viewDraft();
+      return {
+        content: [
+          {
+            type: "text",
+            text: draft.items.length === 0 ? "Your draft is empty." : `Draft has ${draft.items.length} line(s): ${JSON.stringify(draft.items)}`,
+          },
+        ],
+        structuredContent: draftToStructured(draft),
+      };
+    }
+  );
+
+  server.registerTool(
+    "clear_draft",
+    {
+      title: "Clear draft order",
+      description: "Discard your in-progress draft order without creating it.",
+      inputSchema: z.object({}),
+      outputSchema: z.object({ cleared: z.boolean() }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    },
+    async () => {
+      const limited = await enforceRateLimit(env, identity);
+      if (limited) return limited;
+      await getUserState(env, identity).clearDraft();
+      return { content: [{ type: "text", text: "Draft cleared." }], structuredContent: { cleared: true } };
+    }
+  );
+
+  server.registerTool(
+    "submit_draft",
+    {
+      title: "Submit draft order",
+      description:
+        "Create the order in your draft. Requires a customer and at least one line item (set with add_to_draft). Uses the same validation as create_order, and only clears the draft once the order is actually saved.",
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        orderId: z.string(),
+        orderDate: z.string(),
+        total: z.string(),
+        items: z.array(
+          z.object({ productId: z.number(), productName: z.string(), unitPrice: z.string(), quantity: z.number() })
+        ),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    async () => {
+      const limited = await enforceRateLimit(env, identity);
+      if (limited) return limited;
+      const userState = getUserState(env, identity);
+      const draft = await userState.viewDraft();
+      if (draft.customerId === null) {
+        return { isError: true, content: [{ type: "text", text: "Your draft has no customer yet. Call add_to_draft with a customerId first." }] };
+      }
+      if (draft.items.length === 0) {
+        return { isError: true, content: [{ type: "text", text: "Your draft has no line items yet. Call add_to_draft first." }] };
+      }
+      try {
+        const order = await forTenant(env, identity, (client) =>
+          createOrder(client, identity.orgId, { customerId: draft.customerId!, items: draft.items })
+        );
+        // Only clear the draft once Neon has actually saved the order —
+        // a failed create_order (bad customer/product id) should leave the
+        // draft in place so the user can fix it and try again.
+        await userState.clearDraft();
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Created order ${order.orderId} on ${order.orderDate}, total ${order.total}, and cleared your draft:\n${JSON.stringify(order.items)}`,
+            },
+          ],
+          structuredContent: order,
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: err instanceof Error ? err.message : "Could not create the order." }],
+        };
+      }
+    }
+  );
+
+  // Background bulk import (step 12): a CSV too big to insert in one tool
+  // call is split into chunks and sent to a queue; the Worker's queue()
+  // handler below consumes them later, so this tool answers in seconds
+  // regardless of how many rows the CSV has.
+  const IMPORT_CHUNK_SIZE = 50;
+
+  server.registerTool(
+    "bulk_import_orders",
+    {
+      title: "Bulk import orders",
+      description:
+        'Import many historical orders at once from CSV text (header exactly "customer_id,order_date,product_id,quantity"; one order per row, each with a single product and quantity). Validates the header and a row-count limit, then returns an import id right away — call get_import_status with it to watch progress, including any rows that failed and why. Only company admins may call this.',
+      inputSchema: z.object({ csv: z.string().min(1).describe("CSV text, including the header line.") }),
+      outputSchema: z.object({ importId: z.string(), totalRows: z.number().int() }),
+      annotations: { readOnlyHint: false, idempotentHint: false },
+    },
+    async ({ csv }) => {
+      const limited = await enforceRateLimit(env, identity);
+      if (limited) return limited;
+      if (identity.role !== "admin") {
+        return { isError: true, content: [{ type: "text", text: "403: only company admins can bulk-import orders." }] };
+      }
+      let rows;
+      try {
+        rows = parseImportCsv(csv);
+      } catch (err) {
+        return { isError: true, content: [{ type: "text", text: err instanceof Error ? err.message : "Could not parse the CSV." }] };
+      }
+      const importId = crypto.randomUUID();
+      await forTenant(env, identity, (client) => startImport(client, identity.orgId, importId, identity.userId, rows));
+      const messages: { body: ImportBatchMessage }[] = [];
+      for (let i = 0; i < rows.length; i += IMPORT_CHUNK_SIZE) {
+        const chunk = rows.slice(i, i + IMPORT_CHUNK_SIZE);
+        messages.push({
+          body: {
+            orgId: identity.orgId,
+            userId: identity.userId,
+            requestId: crypto.randomUUID(),
+            importId,
+            rows: chunk.map((r) => ({
+              importId,
+              rowNumber: r.rowNumber,
+              customerId: r.customerId,
+              orderDate: r.orderDate,
+              productId: r.productId,
+              quantity: r.quantity,
+            })),
+          },
+        });
+      }
+      await env.ORDER_IMPORTS.sendBatch(messages);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Started import ${importId} with ${rows.length} row(s) across ${messages.length} batch(es), running in the background. Call get_import_status("${importId}") to check progress.`,
+          },
+        ],
+        structuredContent: { importId, totalRows: rows.length },
+      };
+    }
+  );
+
+  server.registerTool(
+    "get_import_status",
+    {
+      title: "Get import status",
+      description:
+        "Check a bulk_import_orders run: rows done, rows failed (with up to 20 reasons shown), and whether it has finished. Keeps working even while the import is still being processed in the background.",
+      inputSchema: z.object({ importId: z.string().describe("The import id returned by bulk_import_orders.") }),
+      outputSchema: z.object({
+        importId: z.string(),
+        status: z.enum(["processing", "done", "refused"]),
+        totalRows: z.number().int(),
+        rowsDone: z.number().int(),
+        rowsFailed: z.number().int(),
+        finished: z.boolean(),
+        failures: z.array(z.object({ rowNumber: z.number().int(), error: z.string() })),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ importId }) => {
+      const status = await forTenant(env, identity, (client) => getImportStatus(client, identity.orgId, importId));
+      if (!status) {
+        return { isError: true, content: [{ type: "text", text: `No import ${importId} found for your company.` }] };
+      }
+      const summary = `Import ${status.importId}: ${status.status}, ${status.rowsDone} done, ${status.rowsFailed} failed of ${status.totalRows}.`;
+      return {
+        content: [
+          { type: "text", text: status.failures.length > 0 ? `${summary}\nFailures: ${JSON.stringify(status.failures)}` : summary },
+        ],
+        structuredContent: status,
+      };
+    }
+  );
+
+  server.registerTool(
+    "search_sales_policy",
+    {
+      title: "Search sales policy",
+      description:
+        "Search your company's sales policies (discounts, returns, credit terms) by meaning, in your own words. Returns up to three matching rules, each with the document and line it came from — cite them when you answer. If nothing is close enough, abstained is true and no passage should be treated as an answer.",
+      inputSchema: z.object({ question: z.string().min(1).describe("Your question, in plain language.") }),
+      outputSchema: z.object({
+        passages: z.array(z.object({ document: z.string(), line: z.number(), content: z.string(), similarity: z.number() })),
+        abstained: z.boolean(),
+        message: z.string().optional(),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ question }) => {
+      const embedding = await embed(env, question);
+      const matches = await forTenant(env, identity, (client) => searchSalesPolicy(client, identity.orgId, embedding));
+      const passages = matches.filter((m) => m.similarity >= SIMILARITY_THRESHOLD);
+      const abstained = passages.length === 0;
+      const message = abstained ? "The policies don't cover this — say so plainly rather than guessing." : undefined;
+      return {
+        content: [
+          {
+            type: "text",
+            text: abstained
+              ? "No policy passage is close enough to this question. The policies don't cover it."
+              : `${passages.length} matching rule(s):\n${JSON.stringify(passages)}`,
+          },
+        ],
+        structuredContent: { passages, abstained, ...(message ? { message } : {}) },
+      };
+    }
+  );
+
+  server.registerTool(
+    "find_products",
+    {
+      title: "Find products",
+      description: "Find your company's products by meaning, from their descriptions (e.g. \"something for keeping vaccines cold\"), not just by exact name.",
+      inputSchema: z.object({ query: z.string().min(1).describe("What you're looking for, in plain language.") }),
+      outputSchema: z.object({
+        products: z.array(z.object({ productId: z.number(), name: z.string(), description: z.string(), similarity: z.number() })),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ query }) => {
+      const embedding = await embed(env, query);
+      const products = await forTenant(env, identity, (client) => findProducts(client, identity.orgId, embedding));
+      return {
+        content: [{ type: "text", text: `${products.length} matching product(s):\n${JSON.stringify(products)}` }],
+        structuredContent: { products },
+      };
+    }
+  );
+
+  server.registerTool(
+    "add_policy_document",
+    {
+      title: "Add a policy document",
+      description:
+        "Replace a sales policy document for your company. Pass one rule per line as \"<number>. <text>\" (e.g. \"1. Returns are accepted within 30 days.\"). Splits it into passages, embeds each one, and replaces any previous version of that document. Only company admins may call this.",
+      inputSchema: z.object({
+        documentId: z.string().min(1).describe("A short name for the document, e.g. \"sales-policy\"."),
+        text: z.string().min(1).max(20000).describe("One numbered rule per line."),
+      }),
+      outputSchema: z.object({ documentId: z.string(), version: z.number(), passages: z.number() }),
+      annotations: { readOnlyHint: false, idempotentHint: false },
+    },
+    async ({ documentId, text }) => {
+      const limited = await enforceRateLimit(env, identity);
+      if (limited) return limited;
+      if (identity.role !== "admin") {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "403: only company admins can add policy documents." }],
+        };
+      }
+      let parsed;
+      try {
+        parsed = parsePolicyDocument(text);
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: err instanceof Error ? err.message : "Could not parse the document." }],
+        };
+      }
+      const passages = await Promise.all(
+        parsed.map(async (p) => ({ line: p.line, content: p.content, embedding: await embed(env, p.content) }))
+      );
+      const version = await forTenant(env, identity, (client) => replacePolicyDocument(client, identity.orgId, documentId, passages));
+      return {
+        content: [{ type: "text", text: `Replaced ${documentId} with ${passages.length} passage(s), now version ${version}.` }],
+        structuredContent: { documentId, version, passages: passages.length },
+      };
+    }
+  );
+
+  // Admin-only: shows a role check at work. A member gets a clear,
+  // 403-style error instead of the tool silently doing nothing.
+  server.registerTool(
+    "list_company_members",
+    {
+      title: "List company members",
+      description:
+        "List everyone in your company and their role (member or admin). Only company admins may call this.",
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        members: z.array(z.object({ userId: z.string(), name: z.string(), email: z.string(), role: z.string() })),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      if (identity.role !== "admin") {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "403: only company admins can list members. Ask your company's admin to run this.",
+            },
+          ],
+        };
+      }
+      const { results } = await env.AUTH_DB.prepare(
+        `SELECT member.userId as userId, member.role as role, user.name as name, user.email as email
+         FROM member JOIN user ON user.id = member.userId
+         WHERE member.organizationId = ?`
+      )
+        .bind(identity.orgId)
+        .all<{ userId: string; role: string; name: string; email: string }>();
+      // See the sales tools' same fix in step 6: some MCP clients only pass
+      // a tool's `content` text to the model, so the text has to carry the
+      // actual data, not just a count.
+      return {
+        content: [{ type: "text", text: `${results.length} member(s): ${JSON.stringify(results)}` }],
+        structuredContent: { members: results },
+      };
+    }
+  );
+
+  // No tool ever changes which company a token speaks for — a token
+  // speaks for one company for its whole life (AGENTS.md: "Where the
+  // tenant comes from"). This just tells the user which companies they
+  // belong to, so they know to reconnect and sign in again to work in a
+  // different one.
+  server.registerTool(
+    "list_my_companies",
+    {
+      title: "List my companies",
+      description:
+        "List every company you belong to and your role in each. To work in a different one, reconnect this server and sign in choosing that company — no tool switches it for you.",
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        companies: z.array(z.object({ orgId: z.string(), name: z.string(), role: z.string() })),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      const { results } = await env.AUTH_DB.prepare(
+        `SELECT organization.id as orgId, organization.name as name, member.role as role
+         FROM member JOIN organization ON organization.id = member.organizationId
+         WHERE member.userId = ?`
+      )
+        .bind(identity.userId)
+        .all<{ orgId: string; name: string; role: string }>();
+      return {
+        content: [
+          {
+            type: "text",
+            text: `${results.length} company(ies): ${JSON.stringify(results)}. Reconnect and sign in to switch.`,
+          },
+        ],
+        structuredContent: { companies: results },
+      };
+    }
+  );
+
+  server.registerTool(
+    "get_company_settings",
+    {
+      title: "Get company settings",
+      description: "Your company's currency, fiscal year start (MM-DD) and sales alert threshold.",
+      inputSchema: z.object({}),
+      outputSchema: z.object({
+        currency: z.string(),
+        fiscalYearStart: z.string(),
+        salesThreshold: z.string(),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      const cacheKey = tenantKey(identity, "settings");
+      const cached = await env.SETTINGS_KV.get<CompanySettings>(cacheKey, "json");
+      const settings = cached ?? (await forTenant(env, identity, (client) => getCompanySettings(client, identity.orgId)));
+      if (!cached) await env.SETTINGS_KV.put(cacheKey, JSON.stringify(settings));
+      return {
+        content: [{ type: "text", text: JSON.stringify(settings) }],
+        structuredContent: settings,
+      };
+    }
+  );
+
+  server.registerTool(
+    "update_company_settings",
+    {
+      title: "Update company settings",
+      description: "Change your company's currency, fiscal year start (MM-DD) or sales alert threshold. Only company admins may call this.",
+      inputSchema: z.object({
+        currency: z.string().length(3).optional().describe("Three-letter currency code, e.g. USD."),
+        fiscalYearStart: z
+          .string()
+          .regex(/^\d{2}-\d{2}$/)
+          .optional()
+          .describe("MM-DD, e.g. 04-01 for an April fiscal year."),
+        salesThreshold: z.number().min(0).optional().describe("Alert threshold for a single sale."),
+      }),
+      outputSchema: z.object({
+        currency: z.string(),
+        fiscalYearStart: z.string(),
+        salesThreshold: z.string(),
+      }),
+      annotations: { readOnlyHint: false, idempotentHint: true },
+    },
+    async (patch) => {
+      const limited = await enforceRateLimit(env, identity);
+      if (limited) return limited;
+      if (identity.role !== "admin") {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "403: only company admins can change settings." }],
+        };
+      }
+      const settings = await forTenant(env, identity, (client) => updateCompanySettings(client, identity.orgId, patch));
+      // Overwrite rather than clear: the next read gets the fresh value
+      // without an extra database round trip.
+      await env.SETTINGS_KV.put(tenantKey(identity, "settings"), JSON.stringify(settings));
+      return {
+        content: [{ type: "text", text: `Updated: ${JSON.stringify(settings)}` }],
+        structuredContent: settings,
+      };
+    }
+  );
+
+  server.registerTool(
+    "update_company_playbook",
+    {
+      title: "Update company playbook",
+      description:
+        "Change your company's own sales targets, product terms or sign-off steps. This text is served to every member of your company through the company-playbook skill, never to another company. Only company admins may call this.",
+      inputSchema: z.object({
+        salesTargets: z.string().max(PLAYBOOK_FIELD_MAX_LENGTH).optional().describe("This company's sales targets, in plain language."),
+        productTerms: z.string().max(PLAYBOOK_FIELD_MAX_LENGTH).optional().describe("This company's product terms, in plain language."),
+        signoffSteps: z.string().max(PLAYBOOK_FIELD_MAX_LENGTH).optional().describe("This company's sign-off steps, in plain language."),
+      }),
+      outputSchema: z.object({
+        salesTargets: z.string(),
+        productTerms: z.string(),
+        signoffSteps: z.string(),
+      }),
+      annotations: { readOnlyHint: false, idempotentHint: true },
+    },
+    async (patch) => {
+      const limited = await enforceRateLimit(env, identity);
+      if (limited) return limited;
+      if (identity.role !== "admin") {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "403: only company admins can change the playbook." }],
+        };
+      }
+      const playbook = await forTenant(env, identity, (client) => updateCompanyPlaybook(client, identity.orgId, patch));
+      return {
+        content: [{ type: "text", text: `Updated your company-playbook skill: ${JSON.stringify(playbook)}` }],
+        structuredContent: playbook,
+      };
+    }
+  );
+
+  server.registerTool(
+    "invite_member",
+    {
+      title: "Invite a member",
+      description:
+        "Invite someone to your company by email. Only company admins may call this. There is no email sending here: share the returned link with them yourself, and they accept it signed in with that exact email address.",
+      inputSchema: z.object({
+        email: z.string().email().describe("The email address to invite."),
+        role: z.enum(["admin", "member"]).default("member"),
+      }),
+      outputSchema: z.object({ invitationId: z.string(), acceptUrl: z.string(), expiresAt: z.string() }),
+      annotations: { readOnlyHint: false, idempotentHint: false },
+    },
+    async ({ email, role }) => {
+      const limited = await enforceRateLimit(env, identity);
+      if (limited) return limited;
+      if (identity.role !== "admin") {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "403: only company admins can invite members." }],
+        };
+      }
+      const id = crypto.randomUUID();
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+      await env.AUTH_DB.prepare(
+        `INSERT INTO invitation (id, organizationId, email, role, status, expiresAt, createdAt, inviterId)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)`
+      )
+        .bind(id, identity.orgId, email.toLowerCase(), role, expiresAt.toISOString(), now.toISOString(), identity.userId)
+        .run();
+      const acceptUrl = `${env.BETTER_AUTH_URL}/accept-invitation?id=${id}`;
+      return {
+        content: [{ type: "text", text: `Invited ${email} as ${role}. Share this link with them: ${acceptUrl}` }],
+        structuredContent: { invitationId: id, acceptUrl, expiresAt: expiresAt.toISOString() },
+      };
+    }
+  );
+
+  server.registerTool(
+    "remove_member",
+    {
+      title: "Remove a member",
+      description: "Remove someone from your company by email. Only company admins may call this; takes effect on their very next call.",
+      inputSchema: z.object({ email: z.string().email().describe("The member's email address.") }),
+      outputSchema: z.object({ removed: z.boolean() }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    },
+    async ({ email }) => {
+      const limited = await enforceRateLimit(env, identity);
+      if (limited) return limited;
+      if (identity.role !== "admin") {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "403: only company admins can remove members." }],
+        };
+      }
+      const target = await env.AUTH_DB.prepare(`SELECT id, email FROM user WHERE email = ? LIMIT 1`)
+        .bind(email.toLowerCase())
+        .first<{ id: string; email: string }>();
+      if (!target) {
+        return { content: [{ type: "text", text: `No account found for ${email}.` }], structuredContent: { removed: false } };
+      }
+      if (target.id === identity.userId) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "You can't remove yourself. Ask another admin to do it." }],
+        };
+      }
+      const { meta } = await env.AUTH_DB.prepare(`DELETE FROM member WHERE organizationId = ? AND userId = ?`)
+        .bind(identity.orgId, target.id)
+        .run();
+      const removed = (meta.rows_written ?? 0) > 0;
+      return {
+        content: [{ type: "text", text: removed ? `Removed ${email}.` : `${email} wasn't a member of your company.` }],
+        structuredContent: { removed },
+      };
+    }
+  );
+
+  return server;
+}
+
+function html(body: string): Response {
+  return new Response(body, { headers: { "content-type": "text/html; charset=utf-8" } });
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    const auth = createAuth(env, ctx);
+
+    if (url.pathname === "/sign-in" && request.method === "GET") {
+      return html(renderSignInPage(url.search));
+    }
+
+    if (url.pathname === "/consent" && request.method === "GET") {
+      return html(renderConsentPage(url.search));
+    }
+
+    if (url.pathname === "/accept-invitation" && request.method === "GET") {
+      const invitationId = url.searchParams.get("id");
+      if (!invitationId) return new Response("Missing invitation id.", { status: 400 });
+      const invitation = await env.AUTH_DB.prepare(
+        `SELECT invitation.email as email, invitation.role as role, invitation.status as status, invitation.expiresAt as expiresAt, organization.name as organizationName
+         FROM invitation JOIN organization ON organization.id = invitation.organizationId
+         WHERE invitation.id = ?`
+      )
+        .bind(invitationId)
+        .first<{ email: string; role: string; status: string; expiresAt: string; organizationName: string }>();
+      if (!invitation) return new Response("No such invitation.", { status: 404 });
+      const session = await auth.api.getSession({ headers: request.headers });
+      return html(
+        renderAcceptInvitationPage({
+          invitationId,
+          organizationName: invitation.organizationName,
+          invitedEmail: invitation.email,
+          role: invitation.role,
+          status: invitation.status,
+          expired: new Date(invitation.expiresAt) < new Date(),
+          signedInEmail: session?.user?.email ?? null,
+        })
+      );
+    }
+
+    if (url.pathname === "/accept-invitation" && request.method === "POST") {
+      const body = await request.json<{ id?: string }>().catch(() => ({}) as { id?: string });
+      if (!body.id) return Response.json({ message: "Missing invitation id." }, { status: 400 });
+      const session = await auth.api.getSession({ headers: request.headers });
+      if (!session?.user?.email) return Response.json({ message: "Sign in first." }, { status: 401 });
+
+      const invitation = await env.AUTH_DB.prepare(
+        `SELECT email, role, status, expiresAt, organizationId FROM invitation WHERE id = ?`
+      )
+        .bind(body.id)
+        .first<{ email: string; role: string; status: string; expiresAt: string; organizationId: string }>();
+      if (!invitation) return Response.json({ message: "No such invitation." }, { status: 404 });
+      if (invitation.status !== "pending" || new Date(invitation.expiresAt) < new Date()) {
+        return Response.json({ message: "This invitation can't be accepted." }, { status: 409 });
+      }
+      if (invitation.email.toLowerCase() !== session.user.email.toLowerCase()) {
+        return Response.json({ message: "Signed in with the wrong account for this invitation." }, { status: 403 });
+      }
+
+      await env.AUTH_DB.batch([
+        env.AUTH_DB.prepare(`INSERT INTO member (id, organizationId, userId, role, createdAt) VALUES (?, ?, ?, ?, ?)`).bind(
+          crypto.randomUUID(),
+          invitation.organizationId,
+          session.user.id,
+          invitation.role,
+          new Date().toISOString()
+        ),
+        env.AUTH_DB.prepare(`UPDATE invitation SET status = 'accepted' WHERE id = ?`).bind(body.id),
+      ]);
+      return Response.json({ ok: true });
+    }
+
+    if (url.pathname === "/mcp") {
+      const resource = `${env.BETTER_AUTH_URL}/mcp`;
+      const protectedFetch = requireMcpAuth(
+        auth,
+        async (req, claims) => {
+          const userId = typeof claims.sub === "string" ? claims.sub : undefined;
+          const orgId = typeof claims.orgId === "string" ? claims.orgId : undefined;
+          if (!userId || !orgId) {
+            return Response.json(
+              { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Token has no company; sign in again." } },
+              { status: 403 }
+            );
+          }
+          const context = await resolveTenant(env, { userId, orgId });
+          if (!context) {
+            return Response.json(
+              { jsonrpc: "2.0", id: null, error: { code: -32001, message: "You are no longer a member of this company." } },
+              { status: 403 }
+            );
+          }
+          const handler = createMcpHandler(() => buildServer(env, context));
+          return handler.fetch(req);
+        },
+        { resource }
+      );
+      return protectedFetch(request);
+    }
+
+    // Everything else is Better Auth's: sign-in/sign-up API, session,
+    // .well-known discovery metadata, and the /oauth2/* authorize, token,
+    // consent and register endpoints mcp() and cimd() add.
+    return auth.handler(request);
+  },
+
+  /**
+   * Consumes bulk_import_orders' queue messages — both the main
+   * learn-mcp-step-12-order-imports queue and (its bodies are the same
+   * shape) its dead-letter queue, told apart by `batch.queue`'s name.
+   * At-least-once delivery means a message can arrive more than once:
+   * processImportBatch's per-row idempotency check (import_rows' status)
+   * is what makes re-processing one safe rather than creating a duplicate
+   * order.
+   */
+  async queue(batch: MessageBatch<ImportBatchMessage>, env: Env): Promise<void> {
+    const isDeadLetter = batch.queue.endsWith("-dlq");
+    for (const message of batch.messages) {
+      const body = message.body;
+      try {
+        if (isDeadLetter) {
+          // The dead-letter consumer doesn't care who started the import
+          // any more — it only needs the right database to record the
+          // failure in, so a user removed partway through still gets
+          // their import finished instead of stuck "processing" forever.
+          const { databaseBinding } = await getTierAndBinding(env, body.orgId);
+          await withTenantConnection(env, { orgId: body.orgId, databaseBinding }, (client, orgId) =>
+            failImportBatch(client, orgId, body.rows, "This batch failed repeatedly and ran out of retries.")
+          );
+          message.ack();
+          continue;
+        }
+
+        // Authority at run time (AGENTS.md): this message may be consumed
+        // long after the tool call that sent it, so re-check — right
+        // before writing anything — that the user who started the import
+        // is still a member of the company with a role allowed to import
+        // orders, rather than trusting whatever was true when they called
+        // bulk_import_orders.
+        const context = await resolveTenant(env, { userId: body.userId, orgId: body.orgId });
+        if (!context || context.role !== "admin") {
+          const { databaseBinding } = context ?? (await getTierAndBinding(env, body.orgId));
+          const reason = context
+            ? "The user who started this import no longer has a role that may import orders."
+            : "The user who started this import is no longer a member of this company.";
+          await withTenantConnection(env, { orgId: body.orgId, databaseBinding }, (client, orgId) =>
+            refuseImport(client, orgId, body.importId, reason)
+          );
+          message.ack();
+          continue;
+        }
+
+        await withTenantConnection(env, context, (client, orgId) => processImportBatch(client, orgId, body.rows));
+        message.ack();
+      } catch (err) {
+        // A transient failure (Neon asleep, a dropped connection): let
+        // Cloudflare retry this message on its own schedule. Once it runs
+        // out of retries, the dead-letter queue above finishes the row
+        // instead of leaving it "pending" forever.
+        console.error("Import batch failed, will retry:", err);
+        message.retry();
+      }
+    }
+  },
+};
