@@ -1,0 +1,6 @@
+{
+  "name": "tmp-embed-once",
+  "main": "index.ts",
+  "compatibility_date": "2026-12-17",
+  "ai": { "binding": "AI" }
+}
