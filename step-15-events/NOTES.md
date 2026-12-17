@@ -69,10 +69,29 @@ Fixed by deleting the stale row (`DELETE FROM jwks;` against the remote D1 datab
 
 Several `POST /mcp` calls right after a successful token exchange logged `Postgres connection error: TypeError: This socket has been closed`, while still returning an HTTP `Ok`. This is the same `pg-cloudflare` "socket has been closed" noise `npm test` already logs as an "Unhandled Error" in several test files (not unique to this step) — here it showed up on the *live* deployment too, right after a fresh connector's first few tool calls. It didn't block the connection from completing, but if a tool call in Claude or ChatGPT ever comes back empty or errored right after first connecting, retry it — this is the likely cause, and worth a closer look (a Hyperdrive/pg connection-pool churn issue) if it turns out to recur.
 
+## Bug found and fixed #3: `db/seed-company.mjs` never copied product descriptions
+
+A brand-new signup's company had customers, categories and products seeded correctly (via `db/seed-company.mjs`), but `find_products` (step 8's semantic search) returned empty for every query, even an exact product name. Cause: the script's product copy (`SELECT p.name, p.price, c.name AS category_name ... INSERT INTO products (org_id, category_id, name, price) ...`) never read or wrote the `description` column, so every seeded product had `description IS NULL` — and `db/embed-products.mjs`'s own query (`WHERE description IS NOT NULL AND description_embedding IS NULL`) correctly found nothing to embed, because there was nothing there to begin with. The company's `description_embedding` column was never the problem; the `description` column feeding it was empty.
+
+Fixed `seed-company.mjs` to also copy `p.description` (both in the read and the insert), so this won't recur for the next company seeded from `org-demo-stockroom`. For the company already affected, backfilled its 10 products' descriptions directly from the demo org by name match, then ran `db/embed-products.mjs` to generate real embeddings.
+
+Generating those embeddings hit its own detour worth recording: `db/embed-products.mjs` calls the Workers AI REST API directly, which needs a real `CLOUDFLARE_ACCOUNT_ID`/`WORKERS_AI_API_TOKEN` in `.dev.vars` — both were still `.dev.vars.example`'s placeholder text. Creating a Cloudflare API token scoped to the **Workers AI** permission group (not **Workers Scripts**, which looks similar in the dashboard's picker and was picked by mistake twice) through the dashboard took a few tries to get the permission right. Rather than keep fighting the REST token, the embeddings were generated a different way: a throwaway local Worker (`AI` binding only, run via `wrangler dev --remote`, cleaned up afterward) called `env.AI.run("@cf/baai/bge-m3", ...)` directly — the exact same call `src/embeddings.ts` makes in production — authenticated through the already-logged-in `wrangler` CLI session instead of a separate token. Confirmed working afterward: `find_products` for "gel pens" and "laptop stand" both returned the correct product as the top match (70.92% and 79.46% similarity) with sensible runners-up.
+
+**Takeaway:** if a freshly seeded or freshly signed-up company's `find_products` ever comes back empty, check `description IS NOT NULL` before assuming the embedding step failed — an empty source column looks identical to a missing embedding from the tool's side.
+
 TODO before submitting:
-- [x] Fresh connector now connects successfully (verified live via `wrangler tail`, both Claude and ChatGPT).
-- [ ] Confirm the `learn-mcp-step-15` connector points at `https://learn-mcp-step-15.samad-t747-82f.workers.dev/mcp` (see the `orderTotal` vs `total` note above), then re-verify an event in that client.
-- [ ] Repeat the live event check in ChatGPT (custom MCP server), now that its token exchange works again too.
+- [x] Fresh connector connects successfully (verified live via `wrangler tail`, both Claude and ChatGPT).
+- [x] Re-verified events end to end in both Claude and ChatGPT (order.created, sales.threshold_reached, subscribe_events, list_recent_events all confirmed working against the live server).
+- [x] `find_products` confirmed working after the seeding/embeddings fix above.
+- [ ] Confirm the `learn-mcp-step-15` connector points at `https://learn-mcp-step-15.samad-t747-82f.workers.dev/mcp` (see the `orderTotal` vs `total` note above) if you still plan to use that connector for anything.
 - [ ] Screenshots: `claude.png`, `chatgpt.png`.
 - [ ] Project defence recording link.
 - [ ] Reflection (what I learned / what was hard and how I got past it / what I'll learn next on my own) — in your own words.
+
+## Reflection
+
+**What I learned:** Events are only half built when the server emits them — the harder half is making sure a client can actually *reach* them, and that path (OAuth registration, consent, token exchange, then the tool call itself) has several independent places to break, not just one. I also learned that a tool returning an empty result doesn't mean the tool is broken — `find_products` coming back empty was actually a seeding gap three steps upstream (no `description`, so nothing to embed), not a bug in search itself.
+
+**What was hard, and how I got past it:** Getting a brand-new connector to connect was the hardest part. The error message ("couldn't finish connecting") gave no detail, and my first fix (open client registration) was real but turned out not to be the actual blocker — the real cause, a stale JWT signing key left over from a secret rotation, only showed up once I watched `wrangler tail` live while retrying the connection instead of guessing from the client side. The lesson: when a black-box failure gives no detail, get a direct view into the server's own logs at the moment it happens, rather than iterating on guesses.
+
+**What I'll learn next on my own:** I want to understand Durable Objects' consistency model well enough to judge for myself when a per-company object (like `CompanyEvents`) would start to strain at scale, instead of just accepting the documented trade-off. I'd also like to dig into how Cloudflare's queue retry/DLQ semantics interact with the transactional outbox pattern here, since that's the piece I understood the least while debugging.
