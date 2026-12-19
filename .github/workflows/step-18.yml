@@ -1,0 +1,126 @@
+name: Step 18 — Deploy and Test
+
+# Scoped to this step's own folder (AGENTS.md: "Each step is self-contained
+# and starts from a copy of the previous step's code") so pushes touching
+# other steps don't run this job, and a future step's own workflow can be
+# added the same way without this one growing to cover it.
+on:
+  push:
+    paths:
+      - "step-18-deploy-and-test/**"
+      - ".github/workflows/step-18.yml"
+  pull_request:
+    paths:
+      - "step-18-deploy-and-test/**"
+      - ".github/workflows/step-18.yml"
+
+defaults:
+  run:
+    working-directory: step-18-deploy-and-test
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+
+      # Same pattern as step 17's own workflow: scripts/test.mjs and
+      # check-architecture.sh's Rule 5 both run through Miniflare's real
+      # Workers runtime against this step's own Neon test branch (step-18),
+      # so CI needs the same .dev.vars this step's README has you keep out
+      # of git. Add each of these as a GitHub Actions secret on YOUR fork
+      # (Settings → Secrets and variables → Actions) before this job can
+      # pass; see NOTES.md for which values (copy them straight out of your
+      # own .dev.vars, never commit that file itself).
+      - name: Write .dev.vars from repository secrets
+        run: |
+          cat > .dev.vars <<EOF
+          BETTER_AUTH_SECRET=${{ secrets.STEP18_BETTER_AUTH_SECRET }}
+          BETTER_AUTH_URL=http://127.0.0.1:8798
+          EMBEDDINGS_MODE=test
+          REQUEST_STATE_SECRET=${{ secrets.STEP18_REQUEST_STATE_SECRET }}
+          DATABASE_URL=${{ secrets.STEP18_TEST_DATABASE_URL }}
+          TEST_DATABASE_URL=${{ secrets.STEP18_TEST_DATABASE_URL }}
+          TEST_CONNECTOR_DATABASE_URL=${{ secrets.STEP18_TEST_CONNECTOR_DATABASE_URL }}
+          CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=${{ secrets.STEP18_TEST_CONNECTOR_DATABASE_URL }}
+          DATABASE_URL_ENTERPRISE=${{ secrets.STEP18_TEST_DATABASE_URL_ENTERPRISE }}
+          TEST_DATABASE_URL_ENTERPRISE=${{ secrets.STEP18_TEST_DATABASE_URL_ENTERPRISE }}
+          TEST_CONNECTOR_DATABASE_URL_ENTERPRISE=${{ secrets.STEP18_TEST_CONNECTOR_DATABASE_URL_ENTERPRISE }}
+          CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_ENTERPRISE=${{ secrets.STEP18_TEST_CONNECTOR_DATABASE_URL_ENTERPRISE }}
+          EOF
+
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run check-architecture
+
+  # Every push to main that passes the tests above deploys straight to
+  # staging — no gate, since staging is exactly where a change is supposed
+  # to be checked before anyone decides it's safe for production.
+  deploy-staging:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run build:widgets
+      - run: npm run typecheck
+      - name: Deploy to Cloudflare Workers (staging)
+        run: npx wrangler deploy --env staging
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+  # Runs the step 17 automated eval script (choice-only, all 30 prompts,
+  # plus a live read-only subset) against the staging deployment that was
+  # just pushed out above — never against production — and blocks the
+  # production gate below if the pass rate isn't 100%. Needs an Anthropic
+  # API key as its own CI secret (never the student's personal key committed
+  # anywhere); a student with no API credits can skip this job (see this
+  # step's README and the Quratulain Zero-Cost AI Workflow) and gate
+  # production on the manual cross-client test plan instead.
+  eval-staging:
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Run automated evals against staging
+        run: npm run evals
+        env:
+          STAGING_URL: https://learn-mcp-step-18-staging.aicodeshub.workers.dev
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+
+  # Gated by a GitHub Environment named "production" — set required
+  # reviewers on it (Settings → Environments → production → protection
+  # rules) so this job pauses for a human's manual approval before it runs,
+  # no matter how green the jobs above are. Without that protection rule
+  # configured, "environment: production" has no gating effect on its own.
+  deploy-production:
+    needs: eval-staging
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run build:widgets
+      - run: npm run typecheck
+      - name: Deploy to Cloudflare Workers (production)
+        run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
