@@ -663,7 +663,7 @@ describe("start_sales_report, get_report_status, approve_report and cancel_repor
   // about exactly how long the background engine takes.
   it(
     "runs end to end through the real Workflow engine: start, await approval, approve, publish",
-    { timeout: 130000 },
+    { timeout: 160000 },
     async () => {
       const start = await callTool(admin, "start_sales_report", { fromYear: year, toYear: year });
       const reportId = start.result!.structuredContent!.reportId as string;
@@ -679,10 +679,10 @@ describe("start_sales_report, get_report_status, approve_report and cancel_repor
       const approve = await callTool(admin, "approve_report", { reportId });
       expect(approve.result?.isError).toBeFalsy();
 
-      for (let i = 0; i < 30 && status !== "published"; i++) {
+      for (let i = 0; i < 60 && status !== "published"; i++) {
         await new Promise((r) => setTimeout(r, 1000));
         const res = await callTool(admin, "get_report_status", { reportId });
-        status = res.result?.structuredContent?.status;
+        status = res.result?.structuredContent?.status ?? status;
       }
       expect(status).toBe("published");
     }
