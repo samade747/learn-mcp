@@ -7,8 +7,8 @@
 // code even though every test passed, so this listener recognizes exactly
 // that one benign rejection and stops it from propagating. Anything else
 // still fails the run.
-addEventListener("unhandledrejection", (event) => {
-  const reason = (event as PromiseRejectionEvent).reason;
+addEventListener("unhandledrejection", (event: PromiseRejectionEvent) => {
+  const reason = event.reason;
   if (reason instanceof TypeError && reason.message === "This socket has been closed") {
     event.preventDefault();
   }
