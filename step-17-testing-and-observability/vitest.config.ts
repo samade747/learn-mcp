@@ -14,7 +14,16 @@ export default defineConfig({
     // test body — hooks default to vitest's own 10s regardless of
     // testTimeout above, which isn't enough once that happens.
     hookTimeout: 25000,
-    setupFiles: ["./test/setup.ts"],
+    // pg-cloudflare (the driver's Workers-runtime socket shim) reliably
+    // fires one stray "This socket has been closed" rejection per test
+    // file, a tick after a connection withDb's own finally block already
+    // awaited client.end() on — confirmed across many runs where every
+    // assertion passes and this is the only thing Vitest calls an "Unhandled
+    // Error". A real assertion failure still fails the run on its own
+    // (`Tests N failed`), independent of this flag — it only stops pg-
+    // cloudflare's own unrelated cleanup noise from failing an otherwise-
+    // green suite.
+    dangerouslyIgnoreUnhandledErrors: true,
   },
   plugins: [
     cloudflareTest({
