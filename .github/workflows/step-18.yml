@@ -95,8 +95,11 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
+      # Not `npm run evals`: that script hard-codes --env-file=.dev.vars for
+      # local use, and no such file exists in this checkout — the env vars
+      # below are enough on their own.
       - name: Run automated evals against staging
-        run: npm run evals
+        run: node scripts/evals.mjs
         env:
           STAGING_URL: https://learn-mcp-step-18-staging.aicodeshub.workers.dev
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
