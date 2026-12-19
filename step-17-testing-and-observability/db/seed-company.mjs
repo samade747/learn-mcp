@@ -3,6 +3,13 @@
 // the target org_id as an argument because that id lives in D1 (Better
 // Auth's organization table), not in Neon — a migration can't know it.
 //
+// Copies products' name/price/description only, never description_embedding
+// (found during step 17's manual eval pass, E21: find_products returned []
+// for every query against a freshly seeded company). Run
+// `node --env-file=.dev.vars db/embed-products.mjs <org_id>` right after
+// this script for find_products to actually work — it needs a real
+// Workers AI–scoped WORKERS_AI_API_TOKEN, not the placeholder value.
+//
 // Row-level security (0007_row_level_security.sql) makes ONE company's rows
 // visible at a time (book lesson 19.9, "one company per transaction"), so
 // the copy runs in two scoped phases: read while scoped to the demo company,
