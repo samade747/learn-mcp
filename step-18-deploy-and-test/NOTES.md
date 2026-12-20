@@ -15,6 +15,17 @@ Staging `/mcp` URL: https://learn-mcp-step-18-staging.aicodeshub.workers.dev/mcp
 
 `eval-staging` additionally needs an `ANTHROPIC_API_KEY` repository secret (your own Anthropic API key, spent only on this job's run). If you have no API credits, skip that job's secret, let it fail, and run `TEST-PLAN.md`'s manual pass against staging instead, recording it here (Quratulain Zero-Cost AI Workflow).
 
+`eval-staging` did run successfully once against this exact deployment
+(run `50601320668`, all 4 jobs green, production approved and deployed). A
+later, purely cosmetic commit (renaming two misnamed screenshots, no code
+change) re-triggered the same pipeline and `eval-staging` failed there with
+`Your credit balance is too low to access the Anthropic API` — the
+account's credits were used up across this step's repeated runs, not a
+code regression. Since the full manual pass (`TEST-PLAN.md`) was already
+done in both clients, and the commit that failed changes no deployable
+code, production was correctly left on the version the last successful
+run deployed rather than redeployed over a screenshot rename.
+
 ## Cross-client testing
 
 Full manual pass (`TEST-PLAN.md`) run against **staging**: both read tools
