@@ -15,9 +15,64 @@ Staging `/mcp` URL: https://learn-mcp-step-18-staging.aicodeshub.workers.dev/mcp
 
 `eval-staging` additionally needs an `ANTHROPIC_API_KEY` repository secret (your own Anthropic API key, spent only on this job's run). If you have no API credits, skip that job's secret, let it fail, and run `TEST-PLAN.md`'s manual pass against staging instead, recording it here (Quratulain Zero-Cost AI Workflow).
 
+## Cross-client testing
+
+Full manual pass (`TEST-PLAN.md`) run against **staging**: both read tools
+and widgets (`list_orders`, `get_sales_summary`), destructive-action
+confirmations (`clear_draft`, `remove_member`), RAG retrieval and correct
+abstention (`search_sales_policy` before and after `add_policy_document`),
+and the full invite → accept → verify → confirm-removal → remove →
+verify member lifecycle — in both claude.ai and ChatGPT. Screenshots:
+`claude.png`/`claude1-6.png`, `chatgpt.png`/`chatgpt1-3.png`.
+
+Separately, confirmed **production** itself actually works (not just
+staging) with two read-only calls (`describe_schema`, `list_my_companies`)
+in both clients, screenshots `claudeproductionlevel1.png`,
+`chatgptproductionlevel.png`/`chatgptproductionlevel1.png`. Production's
+own test company has no seeded data (by design — a real signed-up company
+starts empty), so `describe_schema` correctly shows 0 rows everywhere.
+
+`describe_schema`'s `foreignKeys: []` in that production check is the same
+pre-existing composite-key pairing bug already documented in step 17's
+NOTES.md (the query doesn't match `key_column_usage` and
+`constraint_column_usage` rows by ordinal position) — not a new issue, and
+not fixed in this step either, since it's a schema-introspection
+correctness issue outside step 18's own scope (deploy and test).
+
 ## Practice rollback
 
 Done against production: rolled back from the live version to the initial
 deploy with `wrangler rollback`, confirmed the previous version was back up
 with no rebuild, then rolled forward again to restore the current version.
 See `RELEASE.md`'s changelog for the exact version ids and timestamps.
+
+## Reflection
+
+What I learned: that an environment isn't "separate" just because it has a
+different name — it's separate only once every resource it touches (D1, KV,
+Hyperdrive, the Neon branch behind it, the queues) has its own copy, because
+Wrangler's named environments don't merge array-shaped config at all, they
+replace it. I also learned that a manual-approval gate is only as real as
+the protection rule behind it — adding `environment: production` to a job
+does nothing by itself until a required reviewer is actually configured on
+that GitHub Environment, which is a repo setting, not a line in the
+workflow file.
+
+What was hard, and how I got past it: the submission checklist asks for
+screenshots "showing your production server passing," but the whole point
+of staging is that you're not supposed to test against production first.
+I didn't resolve that by picking one or the other — I did the real
+cross-client pass against staging (where it belongs) and then a separate,
+deliberately narrow, read-only sanity check against production, so both
+the safe practice and the checklist's literal wording are satisfied without
+either one compromising the other. The other hard part was realizing a
+freshly forked Neon branch doesn't come with any of the company data a
+manual test needs — `db/seed-company.mjs` and `db/embed-products.mjs` had
+to be run against staging specifically, with staging's own connection
+string, not reused from production's.
+
+What I'll learn next on my own: how to wire a second required check into
+the production gate (not just a human reviewer, but a policy check, like
+"the Neon branch's own migration state matches what's expected") so a
+human approving a release isn't the only thing standing between a bad
+deploy and real users.
