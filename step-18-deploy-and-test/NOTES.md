@@ -26,6 +26,19 @@ done in both clients, and the commit that failed changes no deployable
 code, production was correctly left on the version the last successful
 run deployed rather than redeployed over a screenshot rename.
 
+A second, separate kind of noise showed up on the same later commits: this
+project's Neon computes scale to zero immediately when idle
+(`suspend_timeout_seconds: 0`, locked on the free plan — see step 17's own
+notes on the same thing), and pushing a branch commit immediately followed
+by moving a tag onto it fires *two* CI runs for the same commit at nearly
+the same second, both hitting this step's one shared Neon test branch at
+once. That shows up as assorted mid-suite failures (`test/db.test.ts`,
+`test/report-workflow.test.ts`) that don't reproduce when the suite runs
+alone — confirmed by `50601320668`, the one run where nothing else was
+racing it, passing cleanly end to end including the production deploy.
+Lesson for next time: don't push a tag onto a commit in the same breath as
+pushing the commit itself.
+
 ## Cross-client testing
 
 Full manual pass (`TEST-PLAN.md`) run against **staging**: both read tools
