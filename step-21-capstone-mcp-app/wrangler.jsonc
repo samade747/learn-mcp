@@ -1,0 +1,171 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "learn-mcp-step-21",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-22",
+  "observability": {
+    "enabled": true
+  },
+  // `npm run build:widgets` (a predev/predeploy/pretest hook) bundles each
+  // widgets/<name>/main.tsx into dist/widgets/<name>.html; this rule lets
+  // src/index.ts `import` that file directly as a string, the same way
+  // Workers reads any other text asset at build time.
+  "rules": [{ "type": "Text", "globs": ["**/*.html"], "fallthrough": true }],
+  "d1_databases": [
+    {
+      "binding": "AUTH_DB",
+      "database_name": "learn-mcp-step-21-auth",
+      "database_id": "13bd7738-a0f1-41f1-98f1-f1badb79460d"
+    }
+  ],
+  // Per-company settings cache: tenantKey(ctx, "settings") keys, cleared
+  // on update_company_settings. Neon's company_settings table stays the
+  // source of truth; this just avoids a database round trip on every
+  // get_company_settings call.
+  "kv_namespaces": [
+    {
+      "binding": "SETTINGS_KV",
+      "id": "3e25785aeec844e89cc203bfe19b099a"
+    }
+  ],
+  // Pools and speeds up the Worker's connections to Neon, as the
+  // least-privilege app_connector role. Query caching is off
+  // (--caching-disabled at creation): every business query depends on the
+  // per-transaction app.tenant_id setting, which isn't part of Hyperdrive's
+  // cache key, so a cached read could hand one company another's rows
+  // (book lesson 19.9). `localConnectionString` is what `wrangler dev`
+  // uses instead, since Hyperdrive's pooling/caching don't apply locally
+  // either way. This capstone uses a brand-new Neon project
+  // (`stockroom-inventory`), not another branch forked into the sales
+  // assistant's own project pair (AGENTS.md: "the capstone starts a new
+  // Neon project or branch") -- a genuinely different product's schema,
+  // not a continuation of that lineage. No enterprise-tier Hyperdrive
+  // binding here: NOTES.md records that extra as considered and left out
+  // for this product's current customer set.
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "f9c999ab772a4052a6cfbd4d7397b218"
+    }
+  ],
+  // The deployed server's own URL. `.dev.vars` overrides this to the local
+  // port during `wrangler dev`, since Better Auth and the MCP resource
+  // identifier both need to match whichever origin is actually serving them.
+  "vars": {
+    "BETTER_AUTH_URL": "https://learn-mcp-step-21.aibazarad.workers.dev"
+  },
+  // One UserState object per signed-in user (src/user-state.ts), holding a
+  // draft purchase order (Extra: consistent per-user state, NOTES.md) and
+  // that user's rate-limit counter. SQLite-backed, the default storage for
+  // a new Durable Object class (no durable storage product to provision
+  // separately, unlike D1/KV/Hyperdrive above).
+  "durable_objects": {
+    "bindings": [
+      { "name": "USER_STATE", "class_name": "UserState" },
+      // One per company (src/company-billing.ts), counting this company's
+      // tool calls against its plan's monthly limit (Extra: self-serve
+      // billing, NOTES.md).
+      { "name": "COMPANY_BILLING", "class_name": "CompanyBilling" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["UserState"] },
+    { "tag": "v2", "new_sqlite_classes": ["CompanyBilling"] }
+  ],
+  // bulk_import_stock_count sends CSV-row batches here (Extra: background
+  // work, NOTES.md); this same Worker's queue() handler (src/index.ts)
+  // consumes them as both the producer and the consumer. The step number
+  // keeps a later step, which copies this config, from taking this step's
+  // own messages (a queue has one consumer). Retries and the dead-letter
+  // queue are set on the consumer below, not here.
+  "queues": {
+    "producers": [
+      { "binding": "STOCK_IMPORTS", "queue": "learn-mcp-step-21-stock-imports" }
+    ],
+    "consumers": [
+      {
+        "queue": "learn-mcp-step-21-stock-imports",
+        "max_batch_size": 10,
+        "max_retries": 3,
+        "dead_letter_queue": "learn-mcp-step-21-stock-imports-dlq"
+      },
+      // No dead_letter_queue here: if marking a batch failed in Neon keeps
+      // failing too (very unlikely -- it's a simple UPDATE), this consumer
+      // retries up to max_retries same as any other, then Cloudflare just
+      // drops the message rather than looping forever.
+      { "queue": "learn-mcp-step-21-stock-imports-dlq", "max_batch_size": 10, "max_retries": 3 }
+    ]
+  },
+  // Better Auth's dependency tree pulls in both the "zod" and "zod/v4"
+  // subpaths; left alone, esbuild bundles two separate Zod instances and
+  // Better Auth's internal z.lazy() calls crash at startup with
+  // "ZodLazy is not a constructor" because the schema it built with one
+  // copy is checked against the other's classes. Aliasing "zod/v4" to our
+  // own "zod" (v4.6.7, already a dependency) collapses them back to one.
+  "alias": {
+    "zod/v4": "zod"
+  },
+  // Named environments: "dev" is just this top-level config run locally
+  // with `wrangler dev` and `.dev.vars` -- no separate deployed resources
+  // needed for it. The unnamed deploy (`npm run deploy`, no `--env`) IS
+  // production, using the resources declared above. `staging` below is a
+  // full, separate copy of every resource -- its own D1, KV, Neon branch
+  // (forked from production's own `main` branch in the same
+  // `stockroom-inventory` project), Hyperdrive config and queues -- so a
+  // bad staging deploy, a staging test run, or staging data can never
+  // touch production. Wrangler environments don't merge array-shaped
+  // config (d1_databases, kv_namespaces, hyperdrive, queues,
+  // durable_objects): each environment restates all of them in full, not
+  // just what differs.
+  "env": {
+    "staging": {
+      "name": "learn-mcp-step-21-staging",
+      "d1_databases": [
+        {
+          "binding": "AUTH_DB",
+          "database_name": "learn-mcp-step-21-staging-auth",
+          "database_id": "21a8ffc8-abef-41c8-a1cd-9f444305f8c6"
+        }
+      ],
+      "kv_namespaces": [
+        {
+          "binding": "SETTINGS_KV",
+          "id": "64726cbc083a4696866c5d9447037b48"
+        }
+      ],
+      "hyperdrive": [
+        {
+          "binding": "HYPERDRIVE",
+          "id": "a56a477adc4948ea9f7c658c0f32b8d1"
+        }
+      ],
+      "vars": {
+        "BETTER_AUTH_URL": "https://learn-mcp-step-21-staging.aibazarad.workers.dev"
+      },
+      "durable_objects": {
+        "bindings": [
+          { "name": "USER_STATE", "class_name": "UserState" },
+          { "name": "COMPANY_BILLING", "class_name": "CompanyBilling" }
+        ]
+      },
+      "migrations": [
+        { "tag": "v1", "new_sqlite_classes": ["UserState"] },
+        { "tag": "v2", "new_sqlite_classes": ["CompanyBilling"] }
+      ],
+      "queues": {
+        "producers": [
+          { "binding": "STOCK_IMPORTS", "queue": "learn-mcp-step-21-staging-stock-imports" }
+        ],
+        "consumers": [
+          {
+            "queue": "learn-mcp-step-21-staging-stock-imports",
+            "max_batch_size": 10,
+            "max_retries": 3,
+            "dead_letter_queue": "learn-mcp-step-21-staging-stock-imports-dlq"
+          },
+          { "queue": "learn-mcp-step-21-staging-stock-imports-dlq", "max_batch_size": 10, "max_retries": 3 }
+        ]
+      }
+    }
+  }
+}

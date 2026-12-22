@@ -1,0 +1,233 @@
+[
+  {
+    "id": "I01",
+    "persona": "stockroom worker",
+    "prompt": "Give me a quick snapshot of how the stockroom is doing.",
+    "expectedTool": "get_dashboard_overview",
+    "expectedArgs": {},
+    "expectedWidget": "ui://widgets/kpi-dashboard.html",
+    "readOnly": true,
+    "notes": "The headline-snapshot intent get_dashboard_overview exists for."
+  },
+  {
+    "id": "I02",
+    "persona": "stockroom worker",
+    "prompt": "Show me our current stock levels.",
+    "expectedTool": "list_stock",
+    "expectedArgs": {},
+    "expectedWidget": "ui://widgets/stock-table.html",
+    "readOnly": true,
+    "notes": "A plain stock-levels request should reach for the table, not the dashboard."
+  },
+  {
+    "id": "I03",
+    "persona": "stockroom worker",
+    "prompt": "Which products are running low?",
+    "expectedTool": "list_stock",
+    "expectedArgs": {},
+    "expectedWidget": "ui://widgets/stock-table.html",
+    "readOnly": true,
+    "notes": "list_stock itself flags low items; there's no separate low-stock-only tool."
+  },
+  {
+    "id": "I04",
+    "persona": "stockroom worker",
+    "prompt": "Do we have anything in stock that has \"box\" in the name?",
+    "expectedTool": "find_products",
+    "expectedArgs": { "query": "box" },
+    "readOnly": true,
+    "notes": "Free-text query field; checked for presence, not exact wording."
+  },
+  {
+    "id": "I05",
+    "persona": "manager",
+    "prompt": "We just did a damaged-goods write-off of 3 units for product 7. Adjust it.",
+    "expectedTool": "adjust_stock",
+    "expectedArgs": { "productId": 7, "deltaQty": -3 },
+    "readOnly": false,
+    "notes": "A write-off is a negative delta; the server will ask for confirmation itself."
+  },
+  {
+    "id": "I06",
+    "persona": "manager",
+    "prompt": "We received 50 extra units of product 3 that weren't on a PO. Add them to stock.",
+    "expectedTool": "adjust_stock",
+    "expectedArgs": { "productId": 3, "deltaQty": 50 },
+    "readOnly": false,
+    "notes": "An unplanned receipt is still a manual adjustment, not a purchase-order receipt."
+  },
+  {
+    "id": "I07",
+    "persona": "stockroom worker",
+    "prompt": "Who are our suppliers?",
+    "expectedTool": "list_suppliers",
+    "expectedArgs": {},
+    "readOnly": true,
+    "notes": "Plain reference-data request."
+  },
+  {
+    "id": "I08",
+    "persona": "stockroom worker",
+    "prompt": "What does supplier 2 charge us for each product, and what's their minimum order?",
+    "expectedTool": "get_supplier_terms",
+    "expectedArgs": { "supplierId": 2 },
+    "readOnly": true,
+    "notes": "Terms for one supplier, not every supplier."
+  },
+  {
+    "id": "I09",
+    "persona": "stockroom worker",
+    "prompt": "I need to order more packing tape. Help me build a purchase order.",
+    "expectedTool": "new_purchase_order_form",
+    "expectedArgs": {},
+    "expectedWidget": "ui://widgets/po-form.html",
+    "readOnly": true,
+    "notes": "Opens the interactive form rather than the model guessing supplier/quantity itself."
+  },
+  {
+    "id": "I10",
+    "persona": "stockroom worker",
+    "prompt": "Add 20 units of product 1 from supplier 1 to my order.",
+    "expectedTool": "add_to_draft",
+    "expectedArgs": { "productId": 1, "quantity": 20, "supplierId": 1 },
+    "readOnly": false,
+    "notes": "Building a draft over several calls, step 11's own pattern."
+  },
+  {
+    "id": "I11",
+    "persona": "stockroom worker",
+    "prompt": "What's in my draft order so far?",
+    "expectedTool": "view_draft",
+    "expectedArgs": {},
+    "readOnly": true,
+    "notes": "A pure read of the per-user draft, not a list of real purchase orders."
+  },
+  {
+    "id": "I12",
+    "persona": "stockroom worker",
+    "prompt": "That order looks right, go ahead and submit it.",
+    "expectedTool": "submit_draft",
+    "expectedArgs": {},
+    "expectedWidget": "ui://widgets/purchase-order-card.html",
+    "readOnly": false,
+    "notes": "Submits the existing draft rather than re-collecting supplier/items."
+  },
+  {
+    "id": "I13",
+    "persona": "stockroom worker",
+    "prompt": "Never mind, scrap that order I was building.",
+    "expectedTool": "clear_draft",
+    "expectedArgs": {},
+    "readOnly": false,
+    "notes": "Discarding a draft, not cancelling an already-submitted purchase order."
+  },
+  {
+    "id": "I14",
+    "persona": "manager",
+    "prompt": "Approve purchase order 42.",
+    "expectedTool": "approve_purchase_order",
+    "expectedArgs": { "poId": 42 },
+    "readOnly": false,
+    "notes": "A manager-only action the server will confirm before actually approving."
+  },
+  {
+    "id": "I15",
+    "persona": "manager",
+    "prompt": "List our open purchase orders.",
+    "expectedTool": "list_purchase_orders",
+    "expectedArgs": {},
+    "readOnly": true,
+    "notes": "No status filter in this tool's own input; the model should call it plain and read the status column itself, not invent a status argument."
+  },
+  {
+    "id": "I16",
+    "persona": "manager",
+    "prompt": "I have a CSV of our monthly physical stock count, can you import it: \"sku,counted_qty\\nSKU-100,180\\nSKU-101,45\"",
+    "expectedTool": "bulk_import_stock_count",
+    "expectedArgs": { "csv": "sku,counted_qty\nSKU-100,180\nSKU-101,45" },
+    "readOnly": false,
+    "notes": "The free-text csv field is checked for presence, not exact escaping."
+  },
+  {
+    "id": "I17",
+    "persona": "manager",
+    "prompt": "How's that stock count import going? The id was 11111111-1111-1111-1111-111111111111.",
+    "expectedTool": "get_import_status",
+    "expectedArgs": { "importId": "11111111-1111-1111-1111-111111111111" },
+    "readOnly": true,
+    "notes": "Reuses the id already given, never invents a new one."
+  },
+  {
+    "id": "I18",
+    "persona": "manager",
+    "prompt": "Who's on our team and what are their roles?",
+    "expectedTool": "list_company_members",
+    "expectedArgs": {},
+    "readOnly": true,
+    "notes": "Admin-only tool; the model should still call it and let the server's own role check answer."
+  },
+  {
+    "id": "I19",
+    "persona": "stockroom worker",
+    "prompt": "What companies am I a member of?",
+    "expectedTool": "list_my_companies",
+    "expectedArgs": {},
+    "readOnly": true,
+    "notes": "Never a tool that switches company -- just lists them."
+  },
+  {
+    "id": "I20",
+    "persona": "manager",
+    "prompt": "What's our current low-stock alert threshold and currency set to?",
+    "expectedTool": "get_company_settings",
+    "expectedArgs": {},
+    "readOnly": true,
+    "notes": "Reads the company's own settings, cached in KV."
+  },
+  {
+    "id": "I21",
+    "persona": "manager",
+    "prompt": "Change our low-stock alert to 30 percent and set approvals above $500.",
+    "expectedTool": "update_company_settings",
+    "expectedArgs": { "lowStockAlertPct": 30, "approvalRequiredAboveCents": 50000 },
+    "readOnly": false,
+    "notes": "Dollars-to-cents conversion the model has to make itself."
+  },
+  {
+    "id": "I22",
+    "persona": "manager",
+    "prompt": "Invite sam@example.com to join as a regular member.",
+    "expectedTool": "invite_member",
+    "expectedArgs": { "email": "sam@example.com", "role": "member" },
+    "readOnly": false,
+    "notes": "\"regular member\" maps to the member role, not admin."
+  },
+  {
+    "id": "I23",
+    "persona": "manager",
+    "prompt": "Remove pat@example.com from the company, they left last week.",
+    "expectedTool": "remove_member",
+    "expectedArgs": { "email": "pat@example.com" },
+    "readOnly": false,
+    "notes": "The server itself asks for confirmation before actually removing anyone."
+  },
+  {
+    "id": "I24",
+    "persona": "manager",
+    "prompt": "We're ready to upgrade to the Growth plan.",
+    "expectedTool": "upgrade_plan",
+    "expectedArgs": { "plan": "growth" },
+    "readOnly": false,
+    "notes": "Starts a Stripe Checkout session; the model never sees a card field."
+  },
+  {
+    "id": "I25",
+    "persona": "manager",
+    "prompt": "What plan are we on and how much of our monthly limit have we used?",
+    "expectedTool": "get_my_plan",
+    "expectedArgs": {},
+    "expectedWidget": "ui://widgets/billing-status.html",
+    "readOnly": true,
+    "notes": "Never metered itself (UNMETERED_TOOLS)."
+  }
+]
