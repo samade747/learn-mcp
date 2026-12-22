@@ -333,3 +333,29 @@ either chat client, showed the actual HTTP status: 500.
   screenshot's refusal could be triggered by hand instead of 300 real
   calls) is restored to the real 300 and redeployed to both environments
   after the screenshots were taken.
+
+## Reflection
+
+What I learned: how to turn a server into something actually sellable --
+Stripe test-mode plans, a per-call usage gate that can't be raced by
+concurrent calls, and why the plan check has to live behind a webhook
+(a Neon row no chat message or widget can set directly) rather than
+anything the model itself could influence.
+
+What was hard, and how I got past it: both Claude and ChatGPT's
+connectors kept failing to connect, over and over, and every `wrangler
+tail` session looked clean ("Ok" on every line), which made it look like
+a platform-side problem outside my control. I kept pushing to have the
+whole server checked again from scratch instead of accepting that
+explanation, and that was the right call -- a real bug was hiding the
+whole time: `REQUEST_STATE_SECRET` had never actually been set as a
+production secret, so every single `/mcp` request was failing with a 500
+that `wrangler tail`'s own "Ok" label doesn't show. Insisting on a full
+recheck, rather than retrying the same thing in the client UI, is what
+actually found it.
+
+What I'll learn next on my own: more about observability for a deployed
+Worker -- specifically how to tell execution outcome apart from the HTTP
+status actually sent to a client, so a bug like this one would surface
+immediately next time instead of needing a manual end-to-end replay to
+catch.
