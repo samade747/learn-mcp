@@ -1,0 +1,230 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "learn-mcp-step-20",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-20",
+  "observability": {
+    "enabled": true
+  },
+  // `npm run build:widgets` (a predev/predeploy/pretest hook) bundles each
+  // widgets/<name>/main.tsx into dist/widgets/<name>.html; this rule lets
+  // src/index.ts `import` that file directly as a string, the same way
+  // Workers reads any other text asset at build time.
+  "rules": [{ "type": "Text", "globs": ["**/*.html"], "fallthrough": true }],
+  "d1_databases": [
+    {
+      "binding": "AUTH_DB",
+      "database_name": "learn-mcp-step-20-auth",
+      "database_id": "a4f9f321-fdff-4cf8-815b-5bddf28d5a64"
+    }
+  ],
+  // Per-company settings cache (prompt 5): tenantKey(ctx, "settings") keys,
+  // cleared on update_company_settings. Neon's company_settings table
+  // stays the source of truth; this just avoids a database round trip on
+  // every get_company_settings call.
+  "kv_namespaces": [
+    {
+      "binding": "SETTINGS_KV",
+      "id": "a6083336a99c47d4bd724513ea19b6ee"
+    }
+  ],
+  // Pools and speeds up the Worker's connections to Neon, as the
+  // least-privilege app_connector role. Query caching is off
+  // (--caching-disabled at creation): every business query depends on the
+  // per-transaction app.tenant_id setting, which isn't part of Hyperdrive's
+  // cache key, so a cached read could hand one company another's rows
+  // (book lesson 19.9). `localConnectionString` is what `wrangler dev`
+  // uses instead, since Hyperdrive's pooling/caching don't apply locally
+  // either way. One-branch-per-step pattern this step: `step-20` branches,
+  // but in a NEW Neon project pair (the original project pair hit the free
+  // plan's 10-branch-per-project cap at step 18 — see docs/costs-and-
+  // cleanup.md) — forked from fresh `main` branches that had every
+  // migration through 0018 applied once, not from step 18's own branches.
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "0937fe1e7cb74258b904fc26d5a1b276"
+    },
+    // A second, dedicated Neon project for the "enterprise" tier (prompt
+    // 4's tenant router): a company's own isolated database behind its own
+    // Hyperdrive config, chosen per request by the `tenants` table, never
+    // by the tool code itself.
+    {
+      "binding": "HYPERDRIVE_ENTERPRISE",
+      "id": "a8f665e6599e4598b3f7289595ae1621"
+    }
+  ],
+  // The deployed server's own URL. `.dev.vars` overrides this to the local
+  // port during `wrangler dev`, since Better Auth and the MCP resource
+  // identifier both need to match whichever origin is actually serving them.
+  "vars": {
+    "BETTER_AUTH_URL": "https://learn-mcp-step-20.aibazarad.workers.dev"
+  },
+  // One UserState object per signed-in user (src/user-state.ts), holding a
+  // draft order and that user's rate-limit counter. SQLite-backed, the
+  // default storage for a new Durable Object class (no durable storage
+  // product to provision separately, unlike D1/KV/Hyperdrive above).
+  "durable_objects": {
+    "bindings": [
+      { "name": "USER_STATE", "class_name": "UserState" },
+      // One per company (src/company-events.ts), holding every member's
+      // event subscription — never per user, since both this step's
+      // events are company-wide (NOTES.md explains the trade-off).
+      { "name": "COMPANY_EVENTS", "class_name": "CompanyEvents" },
+      // One per company (src/company-billing.ts), counting this
+      // company's tool calls against its plan's monthly limit — same
+      // company-wide (never per user) reasoning as COMPANY_EVENTS.
+      { "name": "COMPANY_BILLING", "class_name": "CompanyBilling" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["UserState"] },
+    { "tag": "v2", "new_sqlite_classes": ["CompanyEvents"] },
+    { "tag": "v3", "new_sqlite_classes": ["CompanyBilling"] }
+  ],
+  // The generate_sales_report job (prompt 3): start_sales_report creates an
+  // instance, get_report_status reads its progress back from the `reports`
+  // table, and approve_report sends the event its final publish step waits
+  // for. Unlike Queues (step 12), a Worker binds to a Workflow by its
+  // *class*, not a resource it has to create ahead of time with Wrangler —
+  // the workflow itself is created on first deploy.
+  "workflows": [
+    {
+      "name": "learn-mcp-step-20-sales-report",
+      "binding": "SALES_REPORT",
+      "class_name": "SalesReportWorkflow"
+    }
+  ],
+  // bulk_import_orders (prompt 4) sends CSV-row batches here; this same
+  // Worker's queue() handler (src/index.ts) consumes them as both the
+  // producer and the consumer. The step number keeps a later step, which
+  // copies this config, from taking this step's own messages (a queue has
+  // one consumer). Retries and the dead-letter queue are set on the
+  // consumer below, not here.
+  "queues": {
+    "producers": [
+      { "binding": "ORDER_IMPORTS", "queue": "learn-mcp-step-20-order-imports" },
+      // create_order/submit_draft enqueue a {orgId, eventId} pointer here
+      // right after their transaction commits; queue() (src/index.ts,
+      // told apart from imports by the "-events" in its queue name) reads
+      // the full event back from event_outbox and delivers it to any
+      // webhook subscriber.
+      { "binding": "EVENTS", "queue": "learn-mcp-step-20-events" }
+    ],
+    "consumers": [
+      {
+        "queue": "learn-mcp-step-20-order-imports",
+        "max_batch_size": 10,
+        "max_retries": 3,
+        "dead_letter_queue": "learn-mcp-step-20-order-imports-dlq"
+      },
+      // No dead_letter_queue here: if marking a batch failed in Neon keeps
+      // failing too (very unlikely — it's a simple UPDATE), this consumer
+      // retries up to max_retries same as any other, then Cloudflare just
+      // drops the message rather than looping forever.
+      { "queue": "learn-mcp-step-20-order-imports-dlq", "max_batch_size": 10, "max_retries": 3 },
+      // No dead_letter_queue here either, for the same reason: a webhook
+      // that keeps failing just exhausts max_retries and is dropped —
+      // event_outbox itself (not this queue) is the event's durable
+      // record, readable any time through list_recent_events.
+      { "queue": "learn-mcp-step-20-events", "max_batch_size": 10, "max_retries": 5 }
+    ]
+  },
+  // Used by src/embeddings.ts to call @cf/baai/bge-m3 for search-by-meaning
+  // (step 8). Workers AI's daily free allowance covers bootcamp-size usage.
+  "ai": {
+    "binding": "AI",
+    "remote": true
+  },
+  // Better Auth's dependency tree pulls in both the "zod" and "zod/v4"
+  // subpaths; left alone, esbuild bundles two separate Zod instances and
+  // Better Auth's internal z.lazy() calls crash at startup with
+  // "ZodLazy is not a constructor" because the schema it built with one
+  // copy is checked against the other's classes. Aliasing "zod/v4" to our
+  // own "zod" (v4.6.7, already a dependency) collapses them back to one.
+  "alias": {
+    "zod/v4": "zod"
+  },
+  // Named environments (prompt 1): "dev" is just this top-level config run
+  // locally with `wrangler dev` and `.dev.vars` — no separate deployed
+  // resources needed for it. The unnamed deploy (`npm run deploy`, no
+  // `--env`) IS production, using the resources declared above. `staging`
+  // below is a full, separate copy of every resource — its own D1, KV,
+  // Neon branches (forked from production's own `step-20` branches, so its
+  // schema never drifts from what production actually has), Hyperdrive
+  // configs and queues — so a bad staging deploy, a staging test run, or
+  // staging data can never touch production. Wrangler environments don't
+  // merge array-shaped config (d1_databases, kv_namespaces, hyperdrive,
+  // queues, durable_objects, workflows): each environment restates all of
+  // them in full, not just what differs.
+  "env": {
+    "staging": {
+      "name": "learn-mcp-step-20-staging",
+      "d1_databases": [
+        {
+          "binding": "AUTH_DB",
+          "database_name": "learn-mcp-step-20-staging-auth",
+          "database_id": "fd74055c-8151-4b0e-8d77-5266414fe514"
+        }
+      ],
+      "kv_namespaces": [
+        {
+          "binding": "SETTINGS_KV",
+          "id": "38408c7cbdc94b83a3a6b075d4d0dc26"
+        }
+      ],
+      "hyperdrive": [
+        {
+          "binding": "HYPERDRIVE",
+          "id": "039022190ecc437e8970b0f4907a7274"
+        },
+        {
+          "binding": "HYPERDRIVE_ENTERPRISE",
+          "id": "8fdbf80a6ffe47f498888b26ac62c189"
+        }
+      ],
+      "vars": {
+        "BETTER_AUTH_URL": "https://learn-mcp-step-20-staging.aibazarad.workers.dev"
+      },
+      "durable_objects": {
+        "bindings": [
+          { "name": "USER_STATE", "class_name": "UserState" },
+          { "name": "COMPANY_EVENTS", "class_name": "CompanyEvents" },
+          { "name": "COMPANY_BILLING", "class_name": "CompanyBilling" }
+        ]
+      },
+      "migrations": [
+        { "tag": "v1", "new_sqlite_classes": ["UserState"] },
+        { "tag": "v2", "new_sqlite_classes": ["CompanyEvents"] },
+        { "tag": "v3", "new_sqlite_classes": ["CompanyBilling"] }
+      ],
+      "workflows": [
+        {
+          "name": "learn-mcp-step-20-staging-sales-report",
+          "binding": "SALES_REPORT",
+          "class_name": "SalesReportWorkflow"
+        }
+      ],
+      "queues": {
+        "producers": [
+          { "binding": "ORDER_IMPORTS", "queue": "learn-mcp-step-20-staging-order-imports" },
+          { "binding": "EVENTS", "queue": "learn-mcp-step-20-staging-events" }
+        ],
+        "consumers": [
+          {
+            "queue": "learn-mcp-step-20-staging-order-imports",
+            "max_batch_size": 10,
+            "max_retries": 3,
+            "dead_letter_queue": "learn-mcp-step-20-staging-order-imports-dlq"
+          },
+          { "queue": "learn-mcp-step-20-staging-order-imports-dlq", "max_batch_size": 10, "max_retries": 3 },
+          { "queue": "learn-mcp-step-20-staging-events", "max_batch_size": 10, "max_retries": 5 }
+        ]
+      },
+      "ai": {
+        "binding": "AI",
+        "remote": true
+      }
+    }
+  }
+}

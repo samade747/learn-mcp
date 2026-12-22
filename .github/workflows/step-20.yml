@@ -1,0 +1,138 @@
+name: Step 20 — Billing and Distribution
+
+# Scoped to this step's own folder (AGENTS.md: "Each step is self-contained
+# and starts from a copy of the previous step's code") so pushes touching
+# other steps don't run this job, and a future step's own workflow can be
+# added the same way without this one growing to cover it.
+on:
+  push:
+    paths:
+      - "step-20-billing-and-distribution/**"
+      - ".github/workflows/step-20.yml"
+  pull_request:
+    paths:
+      - "step-20-billing-and-distribution/**"
+      - ".github/workflows/step-20.yml"
+
+defaults:
+  run:
+    working-directory: step-20-billing-and-distribution
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+
+      # Same pattern as steps 17-19's own workflows: scripts/test.mjs and
+      # check-architecture.sh's Rule 5 both run through Miniflare's real
+      # Workers runtime against this step's own Neon test branch (step-20,
+      # in the same second Neon project pair step 19 started using once the
+      # original pair hit the free plan's 10-branch-per-project cap; see
+      # docs/costs-and-cleanup.md), so CI needs the same .dev.vars this
+      # step's README has you keep out of git. Add each of these as a
+      # GitHub Actions secret on YOUR fork (Settings → Secrets and
+      # variables → Actions) before this job can pass; see NOTES.md for
+      # which values (copy them straight out of your own .dev.vars, never
+      # commit that file itself).
+      - name: Write .dev.vars from repository secrets
+        run: |
+          cat > .dev.vars <<EOF
+          BETTER_AUTH_SECRET=${{ secrets.STEP20_BETTER_AUTH_SECRET }}
+          BETTER_AUTH_URL=http://127.0.0.1:8798
+          EMBEDDINGS_MODE=test
+          REQUEST_STATE_SECRET=${{ secrets.STEP20_REQUEST_STATE_SECRET }}
+          DATABASE_URL=${{ secrets.STEP20_TEST_DATABASE_URL }}
+          TEST_DATABASE_URL=${{ secrets.STEP20_TEST_DATABASE_URL }}
+          TEST_CONNECTOR_DATABASE_URL=${{ secrets.STEP20_TEST_CONNECTOR_DATABASE_URL }}
+          CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=${{ secrets.STEP20_TEST_CONNECTOR_DATABASE_URL }}
+          DATABASE_URL_ENTERPRISE=${{ secrets.STEP20_TEST_DATABASE_URL_ENTERPRISE }}
+          TEST_DATABASE_URL_ENTERPRISE=${{ secrets.STEP20_TEST_DATABASE_URL_ENTERPRISE }}
+          TEST_CONNECTOR_DATABASE_URL_ENTERPRISE=${{ secrets.STEP20_TEST_CONNECTOR_DATABASE_URL_ENTERPRISE }}
+          CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE_ENTERPRISE=${{ secrets.STEP20_TEST_CONNECTOR_DATABASE_URL_ENTERPRISE }}
+          EOF
+
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run check-architecture
+
+  # Every push to main that passes the tests above deploys straight to
+  # staging — no gate, since staging is exactly where a change is supposed
+  # to be checked before anyone decides it's safe for production.
+  #
+  # This step stays on the same Cloudflare account step 19 moved to
+  # (docs/costs-and-cleanup.md: Hyperdrive's 10-config limit was hit on the
+  # original account at step 18), with plenty of headroom left (step 20
+  # used 2 more of its 10 D1 databases and 4 more of its 10 Hyperdrive
+  # configs) — so it reuses the same CLOUDFLARE_API_TOKEN_STEP19 /
+  # CLOUDFLARE_ACCOUNT_ID_STEP19 secrets rather than provisioning a third
+  # Cloudflare account.
+  deploy-staging:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run build:widgets
+      - run: npm run typecheck
+      - name: Deploy to Cloudflare Workers (staging)
+        run: npx wrangler deploy --env staging
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN_STEP19 }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID_STEP19 }}
+
+  # Runs step 17's automated eval script (choice-only, inherited from step
+  # 19 unchanged since this step hasn't added or renamed any tool yet —
+  # same reuse step 18 made of step 17's own prompts.json) against the
+  # staging deployment just pushed out above — never against production —
+  # and blocks the production gate below if the pass rate isn't 100%. Needs
+  # an Anthropic API key as its own CI secret; a student with no API
+  # credits can skip this job (see this step's README and the Quratulain
+  # Zero-Cost AI Workflow) and gate production on the manual cross-client
+  # test plan instead.
+  eval-staging:
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Run automated evals against staging
+        run: node scripts/evals.mjs
+        env:
+          STAGING_URL: https://learn-mcp-step-20-staging.aibazarad.workers.dev
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+
+  # Gated by the same "production" GitHub Environment steps 17-19 use
+  # (Settings → Environments → production), whose required-reviewer
+  # protection rule already applies to any workflow job that names it —
+  # nothing new to configure here. It pauses for a human's manual approval
+  # in the Actions tab no matter how green everything above it is.
+  deploy-production:
+    needs: eval-staging
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run build:widgets
+      - run: npm run typecheck
+      - name: Deploy to Cloudflare Workers (production)
+        run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN_STEP19 }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID_STEP19 }}
